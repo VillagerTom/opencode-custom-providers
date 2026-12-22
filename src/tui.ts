@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import { ProviderManager, type ModelDefinition, type ProviderDefinition } from "./rpc.js"
 import { successCheckWithColor } from "./gutter.tsx"
+import { promptMultiline } from "./multiline-editor-dialog.js"
 
 type ListedModel = { id: string; name: string; context?: number; output?: number }
 type SelectOption<Value> = {
@@ -78,6 +79,14 @@ function modelFooter(model: Pick<ModelDefinition, "context" | "output" | "tools"
     model.tools === false ? "no tools" : undefined,
   ].filter(Boolean)
   return parts.length ? parts.join(" · ") : undefined
+}
+
+function parseProviderJSON(value: string): ProviderDefinition {
+  const parsed: unknown = JSON.parse(value)
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("JSON must be a single provider object")
+  }
+  return parsed as ProviderDefinition
 }
 
 function copyToClipboard(value: string): void {
@@ -452,6 +461,23 @@ export default Plugin.define({
       }
     }
 
+    async function importProvider() {
+      const input = await promptMultiline(context, {
+        title: "Import provider",
+        description: "Paste one provider JSON object.",
+        placeholder: "Paste provider JSON here…",
+      })
+      if (input === undefined) return
+      try {
+        const provider = parseProviderJSON(input)
+        const result = await manager.add(provider) as unknown as { provider?: ProviderDefinition }
+        const saved = result.provider ?? provider
+        context.ui.toast.show({ title: "Provider imported", message: saved.name?.trim() || saved.id, variant: "success" })
+      } catch (error) {
+        context.ui.toast.show({ title: "Could not import provider", message: errorMessage(error), variant: "error" })
+      }
+    }
+
     function exportProvider(provider: ProviderDefinition) {
       try {
         copyToClipboard(JSON.stringify(provider, null, 2))
@@ -527,7 +553,16 @@ export default Plugin.define({
 
         const action = choice.action
         if (action?.type === "add") {
-          await configureProvider()
+          const source = await select<"manual" | "import">({
+            title: "Add provider",
+            placeholder: "Choose an import method",
+            options: [
+              { title: "Manual", value: "manual", description: "Configure a provider step by step" },
+              { title: "Import from JSON", value: "import", description: "Paste a provider JSON object exported by this plugin" },
+            ],
+          })
+          if (source === "manual") await configureProvider()
+          if (source === "import") await importProvider()
           continue
         }
         if (action?.type === "delete") {
