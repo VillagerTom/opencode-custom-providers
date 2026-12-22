@@ -15,7 +15,7 @@ function registerIntegration(
   return integrations.transform((editor) => {
     const id = config.integrationID ?? integrationID(config.id)
     editor.update(id, (integration) => {
-      integration.name = config.name
+      integration.name = config.name?.trim() || config.id
     })
     editor.method.update({
       integrationID: id,
@@ -28,7 +28,7 @@ function validProvider(value: unknown): value is ProviderDefinition {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const provider = value as Record<string, unknown>
   if (typeof provider.id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(provider.id)) return false
-  if (typeof provider.name !== "string" || !provider.name.trim()) return false
+  if (provider.name !== undefined && typeof provider.name !== "string") return false
   if (typeof provider.baseURL !== "string" || !/^https?:\/\//i.test(provider.baseURL)) return false
   if (provider.integrationID !== undefined && (
     typeof provider.integrationID !== "string"
@@ -49,7 +49,7 @@ function providerInfo(config: ProviderDefinition) {
   const info = {
     ...Provider.Info.empty(providerID),
     integrationID: Integration.ID.make(config.integrationID ?? integrationID(config.id)),
-    name: config.name,
+    name: config.name?.trim() || config.id,
     activation: "enabled" as const,
     package: config.package ?? "@opencode/ai/providers/openai-compatible",
     headers: config.headers ?? {},
@@ -167,7 +167,7 @@ export default Plugin.define({
       for (const config of providers) {
         const id = config.integrationID ?? integrationID(config.id)
         integrations.update(id, (integration) => {
-          integration.name = config.name
+          integration.name = config.name?.trim() || config.id
         })
         integrations.method.update({
           integrationID: id,
@@ -273,7 +273,7 @@ export default Plugin.define({
           await ctx.integration.connect.key({
             integrationID: provider.integrationID ?? integrationID(provider.id),
             key: request.key,
-            label: provider.name,
+            label: provider.name?.trim() || provider.id,
           })
           return { id: request.id }
         } catch (error) {

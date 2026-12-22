@@ -92,10 +92,13 @@ export default Plugin.define({
       current?: string
       keep?: string
       placeholder?: string
+      clearEmpty?: boolean
     }): Promise<PromptAnswer> {
       const description = [
         options.description,
-        options.current !== undefined ? `Current: ${options.current}. Leave empty to keep it.` : undefined,
+        options.current !== undefined
+          ? `Current: ${options.current}. ${options.clearEmpty ? "Leave empty to use the ID." : "Leave empty to keep it."}`
+          : undefined,
       ].filter(Boolean).join(" ")
       const answer = await context.ui.dialog.prompt({
         title: options.title,
@@ -296,16 +299,14 @@ export default Plugin.define({
 
       const nameResult = await askField({
         title: `${verb} provider · Display name`,
+        description: "Optional. Leave empty to use the provider ID.",
         current: existing?.name,
         keep: existing?.name,
         placeholder: id,
+        clearEmpty: true,
       })
       if (nameResult.cancelled) return
       const name = nameResult.value
-      if (!name) {
-        context.ui.toast.show({ title: "Provider manager", message: "Display name is required.", variant: "error" })
-        return
-      }
 
       const baseURLResult = await askField({
         title: `${verb} provider · API base URL`,
@@ -389,7 +390,7 @@ export default Plugin.define({
       const provider: ProviderDefinition = {
         ...(existing ?? {}),
         id,
-        name,
+        ...(name ? { name } : {}),
         baseURL,
         ...(packageName ? { package: packageName } : {}),
         models,
@@ -428,7 +429,7 @@ export default Plugin.define({
 
     async function removeProvider(provider: ProviderDefinition) {
       const confirmed = await context.ui.dialog.confirm({
-        title: `Remove ${provider.name}?`,
+        title: `Remove ${provider.name?.trim() || provider.id}?`,
         message: "Its models will be removed from OpenCode immediately.",
         label: { confirm: "Remove", cancel: "Keep" },
       })
@@ -469,7 +470,7 @@ export default Plugin.define({
           description: "Enter: edit · Alt+A: add · Ctrl+D: delete",
           placeholder: "Search providers",
           options: providers.map((provider) => ({
-            title: provider.name,
+            title: provider.name?.trim() || provider.id,
             value: provider.id,
             description: `${provider.id} · ${Object.keys(provider.models).length} models · ${provider.baseURL}`,
             searchText: `${provider.id} ${provider.baseURL}`,

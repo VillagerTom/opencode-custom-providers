@@ -15,7 +15,7 @@ export type ModelDefinition = {
 
 export type ProviderDefinition = {
   id: string
-  name: string
+  name?: string
   package?: string
   baseURL: string
   integrationID?: string
@@ -45,7 +45,7 @@ const providerSchema = {
       },
     },
   },
-  required: ["id", "name", "baseURL", "models"],
+  required: ["id", "baseURL", "models"],
   additionalProperties: false,
 }
 
