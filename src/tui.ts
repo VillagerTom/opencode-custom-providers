@@ -445,7 +445,18 @@ export default Plugin.define({
       while (true) {
         let providers: ProviderDefinition[]
         try {
-          const result = await manager.list({}) as unknown as { providers: ProviderDefinition[] }
+          let result: { providers: ProviderDefinition[] } | undefined
+          let lastError: unknown
+          for (const delay of [0, 150, 350, 700]) {
+            if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+            try {
+              result = await manager.list({}) as unknown as { providers: ProviderDefinition[] }
+              break
+            } catch (error) {
+              lastError = error
+            }
+          }
+          if (!result) throw lastError
           providers = result.providers
         } catch (error) {
           context.ui.toast.show({ title: "Provider manager", message: errorMessage(error), variant: "error" })
