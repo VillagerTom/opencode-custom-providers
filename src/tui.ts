@@ -28,7 +28,7 @@ type SelectOptions<Value> = {
   actions?: readonly SelectAction<Value>[]
 }
 type FlexibleSelect = <Value>(options: SelectOptions<Value>) => Promise<Value | undefined>
-type ListAction = { type: "add" } | { type: "delete"; id: string }
+type ListAction = { type: "add" } | { type: "delete"; id: string } | { type: "export"; id: string }
 type ModelListAction = { type: "add" } | { type: "delete"; id: string }
 type PromptAnswer = { cancelled: true } | { cancelled: false; value: string | undefined }
 
@@ -78,6 +78,16 @@ function modelFooter(model: Pick<ModelDefinition, "context" | "output" | "tools"
     model.tools === false ? "no tools" : undefined,
   ].filter(Boolean)
   return parts.length ? parts.join(" · ") : undefined
+}
+
+function copyToClipboard(value: string): void {
+  const runtime = globalThis as unknown as {
+    Buffer?: { from(value: string, encoding: "utf8"): { toString(encoding: "base64"): string } }
+    process?: { stdout?: { write(value: string): boolean } }
+  }
+  const encoded = runtime.Buffer?.from(value, "utf8").toString("base64")
+  if (!encoded || !runtime.process?.stdout) throw new Error("Terminal clipboard access is unavailable")
+  runtime.process.stdout.write(`\u001b]52;c;${encoded}\u0007`)
 }
 
 export default Plugin.define({
@@ -442,6 +452,15 @@ export default Plugin.define({
       }
     }
 
+    function exportProvider(provider: ProviderDefinition) {
+      try {
+        copyToClipboard(JSON.stringify(provider, null, 2))
+        context.ui.toast.show({ title: "Provider exported", message: `${provider.name?.trim() || provider.id} copied as JSON`, variant: "success" })
+      } catch (error) {
+        context.ui.toast.show({ title: "Could not export provider", message: errorMessage(error), variant: "error" })
+      }
+    }
+
     async function manageProviders() {
       while (true) {
         let providers: ProviderDefinition[]
@@ -467,7 +486,7 @@ export default Plugin.define({
         const choice: { action?: ListAction } = {}
         const selected = await select<string>({
           title: providers.length === 0 ? "Custom providers · Alt+A to add" : "Custom providers",
-          description: "Enter: edit · Alt+A: add · Ctrl+D: delete",
+          description: "Enter: edit · Alt+A: add · Alt+E: export · Ctrl+D: delete",
           placeholder: "Search providers",
           options: providers.map((provider) => ({
             title: provider.name?.trim() || provider.id,
@@ -494,6 +513,15 @@ export default Plugin.define({
                 context.ui.dialog.clear()
               },
             },
+            {
+              bind: "alt+e",
+              title: "Export",
+              side: "left",
+              onTrigger: (id) => {
+                choice.action = { type: "export", id }
+                context.ui.dialog.clear()
+              },
+            },
           ],
         })
 
@@ -505,6 +533,11 @@ export default Plugin.define({
         if (action?.type === "delete") {
           const provider = providers.find((item) => item.id === action.id)
           if (provider) await removeProvider(provider)
+          continue
+        }
+        if (action?.type === "export") {
+          const provider = providers.find((item) => item.id === action.id)
+          if (provider) exportProvider(provider)
           continue
         }
         if (typeof selected !== "string") return
