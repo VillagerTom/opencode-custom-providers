@@ -1,10 +1,10 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/plugin"
-import { ProviderManager, type ModelDefinition, type ProviderDefinition } from "./rpc.js"
+import { ProviderManager, type DiscoveredModel, type DiscoveryFormat, type ModelDefinition, type ProviderDefinition } from "./rpc.js"
+import { modelDefinitionError } from "./model.js"
 import { successCheckWithColor } from "./gutter.tsx"
 import { promptMultiline } from "./multiline-editor-dialog.js"
 
-type ListedModel = { id: string; name: string; context?: number; output?: number }
 type SelectOption<Value> = {
   title: string
   value: Value
@@ -30,7 +30,7 @@ type SelectOptions<Value> = {
 }
 type FlexibleSelect = <Value>(options: SelectOptions<Value>) => Promise<Value | undefined>
 type ListAction = { type: "add" } | { type: "delete"; id: string } | { type: "export"; id: string }
-type ModelListAction = { type: "add" } | { type: "delete"; id: string }
+type ModelListAction = { type: "add" } | { type: "delete"; id: string } | { type: "submit" }
 type PromptAnswer = { cancelled: true } | { cancelled: false; value: string | undefined }
 
 const DEFAULT_PACKAGE = "@opencode/ai/providers/openai-compatible"
@@ -60,26 +60,62 @@ function errorMessage(error: unknown): string {
   return String(error)
 }
 
-function positiveInteger(value: string | undefined): number | undefined {
-  if (!value?.trim()) return undefined
-  const parsed = Number(value)
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
-}
-
 function formatTokens(value: number): string {
   if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(1))}M`
   if (value >= 1_000) return `${Number((value / 1_000).toFixed(1))}k`
   return String(value)
 }
 
-function modelFooter(model: Pick<ModelDefinition, "context" | "output" | "tools">): string | undefined {
+function modelFooter(model: Pick<ModelDefinition, "limit" | "capabilities">): string | undefined {
   const parts = [
-    model.context ? `${formatTokens(model.context)} context` : undefined,
-    model.output ? `${formatTokens(model.output)} output` : undefined,
-    model.tools === false ? "no tools" : undefined,
+    model.limit?.context ? `${formatTokens(model.limit.context)} context` : undefined,
+    model.limit?.output ? `${formatTokens(model.limit.output)} output` : undefined,
+    model.capabilities?.tools === false ? "no tools" : undefined,
   ].filter(Boolean)
   return parts.length ? parts.join(" · ") : undefined
 }
+
+function isJSONObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function parseManualModelsJSON(value: string): [string, ModelDefinition][] {
+  const parsed: unknown = JSON.parse(value)
+  if (!isJSONObject(parsed)) throw new Error("JSON must be an object mapping model IDs to model configs")
+  const entries = Object.entries(parsed)
+  if (entries.length === 0) throw new Error("Enter at least one model entry")
+  return entries.map(([id, config]) => {
+    if (!id) throw new Error("Model ID is required")
+    if (id.includes("#")) throw new Error(`Model ID ${id} cannot contain "#"`)
+    if (!isJSONObject(config)) throw new Error(`Model ${id} must be a JSON object`)
+    const error = modelDefinitionError(config)
+    if (error) throw new Error(`Model ${id}: ${error}`)
+    return [id, config as ModelDefinition]
+  })
+}
+
+function parseModelConfigJSON(value: string): ModelDefinition {
+  const parsed: unknown = JSON.parse(value)
+  if (!isJSONObject(parsed)) throw new Error("Model config must be a JSON object")
+  const error = modelDefinitionError(parsed)
+  if (error) throw new Error(error)
+  return parsed as ModelDefinition
+}
+
+const MANUAL_MODEL_PLACEHOLDER = `{
+  "model-id": {
+    "name": "Model name",
+    "limit": {
+      "context": 128000,
+      "output": 16000
+    },
+    "capabilities": {
+      "tools": true,
+      "input": ["text", "image"],
+      "output": ["text"]
+    }
+  }
+}`
 
 function parseProviderJSON(value: string): ProviderDefinition {
   const parsed: unknown = JSON.parse(value)
@@ -134,79 +170,62 @@ export default Plugin.define({
     }
 
     async function manualModel(models: Map<string, ModelDefinition>) {
-      const idResult = await askField({
-        title: "手动输入 · Model ID",
-        description: "API model ID used in requests.",
-        placeholder: "model-id",
+      const input = await promptMultiline(context, {
+        title: "Manual · Model JSON",
+        description: "Enter model entries as JSON. Each key is the model ID used by OpenCode.",
+        placeholder: MANUAL_MODEL_PLACEHOLDER,
+        rows: 18,
       })
-      if (idResult.cancelled) return
-      const id = idResult.value
-      if (!id) {
-        context.ui.toast.show({ title: "Provider manager", message: "Model ID is required.", variant: "error" })
-        return
+      if (input === undefined) return
+      try {
+        const entries = parseManualModelsJSON(input)
+        for (const [id] of entries) {
+          if (models.has(id)) throw new Error(`Model ${id} is already in the list.`)
+        }
+        for (const [id, config] of entries) models.set(id, config)
+      } catch (error) {
+        context.ui.toast.show({ title: "Invalid model JSON", message: errorMessage(error), variant: "error" })
       }
-      if (models.has(id)) {
-        context.ui.toast.show({ title: "Provider manager", message: `Model ${id} is already in the list.`, variant: "error" })
-        return
+    }
+
+    async function editModel(models: Map<string, ModelDefinition>, id: string) {
+      const input = await promptMultiline(context, {
+        title: `Edit model · ${id}`,
+        description: "Edit the OpenCode model config JSON. The model ID is not changed.",
+        value: JSON.stringify(models.get(id) ?? {}, null, 2),
+        rows: 18,
+      })
+      if (input === undefined) return
+      try {
+        models.set(id, parseModelConfigJSON(input))
+      } catch (error) {
+        context.ui.toast.show({ title: "Invalid model JSON", message: errorMessage(error), variant: "error" })
       }
-
-      const nameResult = await askField({
-        title: "手动输入 · Display name",
-        placeholder: id,
-      })
-      if (nameResult.cancelled) return
-      const name = nameResult.value ?? id
-
-      const contextResult = await askField({
-        title: "手动输入 · Context limit",
-        placeholder: "Leave empty to use runtime default",
-      })
-      if (contextResult.cancelled) return
-      const contextLimit = positiveInteger(contextResult.value)
-      if (contextResult.value !== undefined && !contextLimit) {
-        context.ui.toast.show({ title: "Provider manager", message: "Token limits must be positive whole numbers.", variant: "error" })
-        return
-      }
-
-      const outputResult = await askField({
-        title: "手动输入 · Output limit",
-        placeholder: "Leave empty to use runtime default",
-      })
-      if (outputResult.cancelled) return
-      const outputLimit = positiveInteger(outputResult.value)
-      if (outputResult.value !== undefined && !outputLimit) {
-        context.ui.toast.show({ title: "Provider manager", message: "Token limits must be positive whole numbers.", variant: "error" })
-        return
-      }
-
-      const tools = await select<boolean>({
-        title: "手动输入 · Models support tool calling?",
-        options: [
-          { title: "Yes", value: true },
-          { title: "No", value: false },
-        ],
-      })
-      if (tools === undefined) return
-
-      models.set(id, {
-        name,
-        ...(contextLimit !== undefined ? { context: contextLimit } : {}),
-        ...(outputLimit !== undefined ? { output: outputLimit } : {}),
-        tools,
-      })
     }
 
     async function fetchModelsInto(
       models: Map<string, ModelDefinition>,
       options: { baseURL: string; apiKey: string; providerID?: string },
     ) {
-      let availableModels: ListedModel[]
+      const format = await select<DiscoveryFormat>({
+        title: "Discover · Format",
+        placeholder: "Choose the gateway model list format",
+        options: [
+          { title: "OpenAI-compatible", value: "openai", description: `${options.baseURL}/models` },
+          { title: "OpenRouter", value: "openrouter", description: "OpenRouter model list metadata" },
+          { title: "LiteLLM", value: "litellm", description: "LiteLLM /v1/model/info metadata" },
+        ],
+      })
+      if (format === undefined) return
+
+      let availableModels: DiscoveredModel[]
       try {
         const result = await manager.discover({
           baseURL: options.baseURL,
           ...(options.apiKey ? { apiKey: options.apiKey } : {}),
           ...(options.providerID ? { providerID: options.providerID } : {}),
-        }) as unknown as { models: ListedModel[] }
+          format,
+        }) as unknown as { models: DiscoveredModel[] }
         availableModels = result.models
       } catch (error) {
         context.ui.toast.show({ title: "Could not fetch models", message: errorMessage(error), variant: "error" })
@@ -219,11 +238,8 @@ export default Plugin.define({
       for (const model of availableModels) {
         if (selected.has(model.id)) {
           if (!models.has(model.id)) {
-            models.set(model.id, {
-              name: model.name,
-              ...(model.context !== undefined ? { context: model.context } : {}),
-              ...(model.output !== undefined ? { output: model.output } : {}),
-            })
+            const { id, ...definition } = model
+            models.set(id, definition)
           }
         } else if (models.has(model.id)) {
           models.delete(model.id)
@@ -240,6 +256,7 @@ export default Plugin.define({
         const choice: { action?: ModelListAction } = {}
         const selected = await select<string>({
           title: models.size === 0 ? "Custom models · Alt+A to add" : "Custom models",
+          description: "Enter: edit · Alt+A: add · Ctrl+D: delete · Ctrl+Enter: submit",
           placeholder: "Search models",
           options: [...models.entries()].map(([id, model]) => ({
             title: model.name ?? id,
@@ -270,6 +287,16 @@ export default Plugin.define({
                 context.ui.dialog.clear()
               },
             },
+            {
+              bind: "ctrl+return",
+              title: "Submit",
+              side: "right",
+              selection: "none",
+              onTrigger: () => {
+                choice.action = { type: "submit" }
+                context.ui.dialog.clear()
+              },
+            },
           ],
         })
 
@@ -279,24 +306,27 @@ export default Plugin.define({
           continue
         }
         if (action?.type === "add") {
-          const source = await select<"manual" | "fetch">({
-            title: "添加模型",
-            placeholder: "选择添加方式",
+          const source = await select<"manual" | "discover">({
+            title: "Add models",
+            placeholder: "Choose how to add models",
             options: [
-              { title: "手动输入", value: "manual", description: "输入模型 ID、名称和参数" },
-              { title: "获取模型", value: "fetch", description: `从 ${options.baseURL}/models 获取` },
+              { title: "Discover", value: "discover", description: `Fetch models from ${options.baseURL}` },
+              { title: "Manual", value: "manual", description: "Enter the model fields as JSON" },
             ],
           })
           if (source === "manual") await manualModel(models)
-          if (source === "fetch") await fetchModelsInto(models, options)
+          if (source === "discover") await fetchModelsInto(models, options)
           continue
+        }
+        if (action?.type === "submit") {
+          if (models.size === 0) {
+            context.ui.toast.show({ title: "Provider manager", message: "Add at least one model before submitting.", variant: "error" })
+            continue
+          }
+          return Object.fromEntries(models)
         }
         if (typeof selected !== "string") return undefined
-        if (models.size === 0) {
-          context.ui.toast.show({ title: "Provider manager", message: "Add at least one model before submitting.", variant: "error" })
-          continue
-        }
-        return Object.fromEntries(models)
+        await editModel(models, selected)
       }
     }
 
@@ -597,7 +627,7 @@ export default Plugin.define({
 
 async function selectModels(
   context: Context,
-  models: ListedModel[],
+  models: DiscoveredModel[],
   initialSelected: readonly string[] = [],
 ): Promise<string[] | undefined> {
   const select = context.ui.dialog.select as unknown as FlexibleSelect
@@ -618,10 +648,13 @@ async function selectModels(
       placeholder: "Search available models",
       ...(focus ? { current: focus } : {}),
       options: models.map((model) => ({
-        title: model.name,
+        title: model.name ?? model.id,
         value: model.id,
-        description: model.id,
-        searchText: `${model.id} ${model.name}`,
+        description: [
+          model.id,
+          model.modelID && model.modelID !== model.id ? `API ID: ${model.modelID}` : undefined,
+        ].filter(Boolean).join(" · "),
+        searchText: `${model.id} ${model.modelID ?? model.id} ${model.name ?? ""}`,
         footer: modelFooter(model),
         ...(selected.has(model.id) ? { gutter: includedGutter } : {}),
       })),

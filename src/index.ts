@@ -1,5 +1,7 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
-import { ProviderManager, type ProviderDefinition } from "./rpc.js"
+import { ProviderManager, type DiscoveryFormat, type ModelCost, type ProviderDefinition } from "./rpc.js"
+import { modelDefinitionError, normalizeModelDefinitions } from "./model.js"
+import { discoverModels } from "./discovery.ts"
 
 const STORAGE_KEY = "providers"
 const INTEGRATION_PREFIX = "opencode-custom-provider:"
@@ -24,24 +26,46 @@ function registerIntegration(
   })
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((item) => typeof item === "string")
+}
+
 function validProvider(value: unknown): value is ProviderDefinition {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const provider = value as Record<string, unknown>
   if (typeof provider.id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(provider.id)) return false
   if (provider.name !== undefined && typeof provider.name !== "string") return false
+  if (provider.package !== undefined && typeof provider.package !== "string") return false
   if (typeof provider.baseURL !== "string" || !/^https?:\/\//i.test(provider.baseURL)) return false
   if (provider.integrationID !== undefined && (
     typeof provider.integrationID !== "string"
     || !/^[a-z0-9][a-z0-9:_-]*$/i.test(provider.integrationID)
   )) return false
-  if (provider.models === undefined || typeof provider.models !== "object" || provider.models === null || Array.isArray(provider.models)) return false
-  const models = provider.models as Record<string, unknown>
-  if (Object.keys(models).length === 0) return false
-  return Object.entries(models).every(([id, model]) => {
-    if (!id || typeof model !== "object" || model === null || Array.isArray(model)) return false
-    const entry = model as Record<string, unknown>
-    return ["context", "output"].every((key) => entry[key] === undefined || (typeof entry[key] === "number" && entry[key] > 0))
+  if (provider.headers !== undefined && !isStringRecord(provider.headers)) return false
+  if (provider.body !== undefined && !isRecord(provider.body)) return false
+  if (provider.settings !== undefined && !isRecord(provider.settings)) return false
+  if (!isRecord(provider.models)) return false
+  const models = normalizeModelDefinitions(provider.models)
+  if (!models) return false
+  return Object.entries(provider.models).every(([, model]) => {
+    const error = modelDefinitionError(model)
+    return error === undefined
   })
+}
+
+function normalizeProvider(value: unknown): ProviderDefinition | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const provider = value as Record<string, unknown>
+  if (!isRecord(provider.models)) return undefined
+  const models = normalizeModelDefinitions(provider.models)
+  if (!models) return undefined
+  const { discovery: _discovery, ...rest } = provider
+  const normalized = { ...rest, models }
+  return validProvider(normalized) ? normalized : undefined
 }
 
 function providerInfo(config: ProviderDefinition) {
@@ -61,34 +85,35 @@ function providerInfo(config: ProviderDefinition) {
   }
   const models = Object.entries(config.models).map(([id, modelConfig]) => {
     const defaults = Model.Info.default(providerID, Model.ID.make(id))
+    const cost = normalizeCost(modelConfig.cost)
+    const variants = modelConfig.variants?.map((variant) => ({
+      id: variant.id,
+      ...(variant.settings ? { settings: variant.settings } : {}),
+      ...(variant.headers ? { headers: variant.headers } : {}),
+      ...(variant.body ? { body: variant.body } : {}),
+    }))
     const model = {
       ...defaults,
       name: modelConfig.name ?? id,
       modelID: modelConfig.modelID ?? id,
+      ...(modelConfig.family ? { family: modelConfig.family } : {}),
+      ...(modelConfig.package ? { package: modelConfig.package } : {}),
+      ...(modelConfig.compatibility ? { compatibility: modelConfig.compatibility } : {}),
       limit: {
         ...defaults.limit,
-        ...(modelConfig.context !== undefined ? { context: modelConfig.context } : {}),
-        ...(modelConfig.output !== undefined ? { output: modelConfig.output } : {}),
+        ...(modelConfig.limit?.context !== undefined ? { context: modelConfig.limit.context } : {}),
+        ...(modelConfig.limit?.input !== undefined ? { input: modelConfig.limit.input } : {}),
+        ...(modelConfig.limit?.output !== undefined ? { output: modelConfig.limit.output } : {}),
       },
       capabilities: {
         ...defaults.capabilities,
-        ...(modelConfig.tools !== undefined ? { tools: modelConfig.tools } : {}),
-        ...(modelConfig.input ? {
-          input: Object.entries(modelConfig.input)
-            .filter(([, enabled]) => enabled)
-            .map(([modality]) => modality),
-        } : {}),
+        ...(modelConfig.capabilities?.tools !== undefined ? { tools: modelConfig.capabilities.tools } : {}),
+        ...(modelConfig.capabilities?.input !== undefined ? { input: modelConfig.capabilities.input } : {}),
+        ...(modelConfig.capabilities?.output !== undefined ? { output: modelConfig.capabilities.output } : {}),
       },
-      ...(modelConfig.cost ? {
-        cost: [{
-          input: modelConfig.cost.input ?? 0,
-          output: modelConfig.cost.output ?? 0,
-          cache: {
-            read: modelConfig.cost.cacheRead ?? 0,
-            write: modelConfig.cost.cacheWrite ?? 0,
-          },
-        }],
-      } : {}),
+      enabled: modelConfig.disabled ? false : defaults.enabled,
+      ...(cost ? { cost } : {}),
+      ...(variants ? { variants } : {}),
       ...(modelConfig.headers ? { headers: modelConfig.headers } : {}),
       ...(modelConfig.body ? { body: modelConfig.body } : {}),
       ...(modelConfig.settings ? { settings: modelConfig.settings } : {}),
@@ -98,57 +123,26 @@ function providerInfo(config: ProviderDefinition) {
   return { info, models }
 }
 
+function normalizeCost(cost: ModelCost | ModelCost[] | undefined) {
+  if (!cost) return undefined
+  const list = Array.isArray(cost) ? cost : [cost]
+  return list.map((item) => ({
+    input: item.input,
+    output: item.output,
+    ...(item.tier ? { tier: item.tier } : {}),
+    cache: {
+      read: item.cache?.read ?? 0,
+      write: item.cache?.write ?? 0,
+    },
+  }))
+}
+
 function readSaved(value: unknown): ProviderDefinition[] {
   if (!Array.isArray(value)) return []
-  return value.filter(validProvider)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function tokenLimit(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
-}
-
-async function discoverModels(baseURL: string, apiKey?: string) {
-  try {
-    const url = new URL(baseURL)
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Endpoint must use HTTP or HTTPS")
-    const basePath = url.pathname.replace(/\/+$/, "")
-    url.pathname = basePath.endsWith("/models") ? basePath : `${basePath}/models`
-    const response = await fetch(url, {
-      headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!response.ok) throw new Error(`GET ${url} returned HTTP ${response.status} ${response.statusText}`)
-
-    const payload: unknown = await response.json()
-    const entries = Array.isArray(payload) ? payload : isRecord(payload) && Array.isArray(payload.data) ? payload.data : undefined
-    if (!entries) throw new Error("The endpoint response is not an OpenAI-compatible model list (expected a data array)")
-    const models = entries.flatMap((entry) => {
-      if (typeof entry === "string") return entry ? [{ id: entry, name: entry }] : []
-      if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id) return []
-      const context = tokenLimit(entry.context_length ?? entry.context_window ?? entry.context)
-      const output = tokenLimit(entry.max_output_tokens ?? entry.max_tokens ?? entry.output)
-      return [{
-        id: entry.id,
-        name: typeof entry.name === "string" && entry.name.trim() ? entry.name : entry.id,
-        ...(context ? { context } : {}),
-        ...(output ? { output } : {}),
-      }]
-    })
-    if (models.length === 0) throw new Error("The endpoint returned no usable model IDs")
-    return models
-  } catch (error) {
-    if (error instanceof Error && error.name === "TimeoutError") {
-      throw new Error("Model discovery timed out after 15 seconds")
-    }
-    if (error instanceof Error && error.name === "TypeError") {
-      throw new Error(`Could not connect to model endpoint: ${error.message}`)
-    }
-    throw error
-  }
+  return value.flatMap((item) => {
+    const provider = normalizeProvider(item)
+    return provider ? [provider] : []
+  })
 }
 
 export default Plugin.define({
@@ -191,14 +185,14 @@ export default Plugin.define({
     const rpc = await ctx.rpc.register(ProviderManager, {
       list: async () => ({ providers }),
       add: async (input, rpcContext) => {
-        input = input as ProviderDefinition
-        if (!validProvider(input)) return rpcContext.error("invalid_provider", "Provider configuration is invalid", {})
-        if (providers.some((provider) => provider.id === input.id)) {
-          return rpcContext.error("duplicate_provider", `Provider ${input.id} already exists`, { id: input.id })
+        const normalizedInput = normalizeProvider(input)
+        if (!normalizedInput) return rpcContext.error("invalid_provider", "Provider configuration is invalid", {})
+        if (providers.some((provider) => provider.id === normalizedInput.id)) {
+          return rpcContext.error("duplicate_provider", `Provider ${normalizedInput.id} already exists`, { id: normalizedInput.id })
         }
         const normalized = {
-          ...input,
-          integrationID: input.integrationID ?? integrationID(input.id),
+          ...normalizedInput,
+          integrationID: normalizedInput.integrationID ?? integrationID(normalizedInput.id),
         }
         const next = [...providers, normalized]
         await ctx.storage.set(STORAGE_KEY, next as never)
@@ -214,16 +208,17 @@ export default Plugin.define({
         if (index === -1) {
           return rpcContext.error("provider_not_found", `Provider ${request.id} does not exist`, { id: request.id })
         }
-        if (!validProvider(request.provider)) {
+        const normalizedInput = normalizeProvider(request.provider)
+        if (!normalizedInput) {
           return rpcContext.error("invalid_provider", "Provider configuration is invalid", {})
         }
-        if (request.provider.id !== request.id && providers.some((provider, providerIndex) => providerIndex !== index && provider.id === request.provider.id)) {
-          return rpcContext.error("duplicate_provider", `Provider ${request.provider.id} already exists`, { id: request.provider.id })
+        if (normalizedInput.id !== request.id && providers.some((provider, providerIndex) => providerIndex !== index && provider.id === normalizedInput.id)) {
+          return rpcContext.error("duplicate_provider", `Provider ${normalizedInput.id} already exists`, { id: normalizedInput.id })
         }
         const current = providers[index]
         const normalized = {
-          ...request.provider,
-          integrationID: current?.integrationID ?? request.provider.integrationID ?? integrationID(request.provider.id),
+          ...normalizedInput,
+          integrationID: current?.integrationID ?? normalizedInput.integrationID ?? integrationID(normalizedInput.id),
         }
         const next = providers.map((provider, providerIndex) => providerIndex === index ? normalized : provider)
         await ctx.storage.set(STORAGE_KEY, next as never)
@@ -238,14 +233,13 @@ export default Plugin.define({
         return { provider: normalized }
       },
       discover: async (input, rpcContext) => {
-        const request = input as { baseURL: string; apiKey?: string; providerID?: string }
+        const request = input as { baseURL: string; apiKey?: string; providerID?: string; format?: DiscoveryFormat }
         try {
+          const provider = request.providerID ? providers.find((item) => item.id === request.providerID) : undefined
           let apiKey = request.apiKey
-          if (!apiKey && request.providerID) {
-            const provider = providers.find((item) => item.id === request.providerID)
-            if (provider) apiKey = await savedKey(provider)
-          }
-          return { models: await discoverModels(request.baseURL, apiKey) }
+          if (!apiKey && provider) apiKey = await savedKey(provider)
+          const format: DiscoveryFormat = request.format ?? "openai"
+          return { models: await discoverModels(request.baseURL, apiKey, format, provider?.headers) }
         } catch (error) {
           return rpcContext.error("discovery_failed", String(error), { message: String(error) })
         }

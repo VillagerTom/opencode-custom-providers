@@ -17,10 +17,12 @@
     "@opencode/plugin": "2.0.6"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   },
   "scripts": {
-    "test:models": "node scripts/test-model-discovery.mjs",
+    "test:models": "tsx scripts/test-model-discovery.ts",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

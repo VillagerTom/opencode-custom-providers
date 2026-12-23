@@ -34,6 +34,7 @@ declare namespace JSX {
       height?: number | string
       width?: number | string
       placeholder?: string
+      initialValue?: string
       focused?: boolean
       onContentChange?: (value: string) => void
       onCursorChange?: (value: { line: number; visualColumn: number }) => void

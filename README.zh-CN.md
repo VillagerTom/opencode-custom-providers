@@ -23,6 +23,7 @@ Provider 定义、模型元数据、API base URL 和协议 package 选择保存�
 项目由 OpenCode 服务端插件和 TUI 插件组成。服务端负责保存 provider 定义、注册 integration 和 provider、发现模型，并提供 provider 管理 RPC；TUI 负责交互界面并调用 RPC。
 
 - `src/index.ts` — provider 注册、凭据 integration、持久化和服务端 RPC 处理。
+- `src/discovery.ts` — 插件与测试脚本共用的网关发现 URL 构造、请求、分页和模型格式转换逻辑。
 - `src/rpc.ts` — provider/model 类型与 RPC schema。
 - `src/tui.ts` — TUI 命令和管理界面。
 
@@ -35,4 +36,4 @@ pnpm install
 pnpm typecheck
 ```
 
-在安装了 `zenity` 的 Linux 桌面环境中，`pnpm test:models` 可交互测试模型端点。脚本会询问 base URL 和 API key，请求该地址的 `/models` 路径，并输出 HTTP 状态与模型 ID；不会保存 key 或输出响应正文。
+在安装了 `zenity` 的 Linux 桌面环境中，`pnpm test:models` 可交互测试模型端点。脚本会询问 base URL、API key 和发现格式（`openai`、`openrouter` 或 `litellm`），使用与插件相同的发现路径和解析逻辑，将 HTTP 状态输出到错误流，并以格式化 JSON 输出原始响应；传入 `--formatted` 时改为输出经 discovery 格式转换后的模型；不会保存 key。

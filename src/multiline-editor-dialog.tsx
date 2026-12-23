@@ -40,6 +40,7 @@ export type MultilineEditorOptions = {
   title: string
   description?: string
   placeholder?: string
+  value?: string
   rows?: number
 }
 
@@ -117,12 +118,18 @@ export function promptMultiline(context: Context, options: MultilineEditorOption
                 ref={(element) => {
                   editor = element
                   queueMicrotask(() => {
-                    if (!settled) element.focus()
+                    if (!settled) {
+                      const initialLines = (options.value ?? "").split("\n").length
+                      element.height = Math.max(rows, initialLines, element.virtualLineCount ?? 0)
+                      syncScroll()
+                      element.focus()
+                    }
                   })
                 }}
                 focused
                 height={rows}
                 width="100%"
+                initialValue={options.value}
                 placeholder={placeholder}
                 onContentChange={() => {
                   if (!editor) return
