@@ -1,7 +1,7 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { ProviderManager, type DiscoveryFormat, type ModelCost, type ProviderDefinition } from "./rpc.js"
 import { modelDefinitionError, normalizeModelDefinitions } from "./model.js"
-import { discoverModels } from "./discovery.ts"
+import { discoverModelsWithPayloads } from "./discovery.ts"
 
 const STORAGE_KEY = "providers"
 const INTEGRATION_PREFIX = "opencode-custom-provider:"
@@ -130,9 +130,12 @@ function normalizeCost(cost: ModelCost | ModelCost[] | undefined) {
     input: item.input,
     output: item.output,
     ...(item.tier ? { tier: item.tier } : {}),
+    // The runtime requires numeric cache prices. A missing cache price means "not reported",
+    // not "free"; fall back to the input price to avoid understating cost (OpenCode discovery
+    // adapters use the same conservative fallback).
     cache: {
-      read: item.cache?.read ?? 0,
-      write: item.cache?.write ?? 0,
+      read: item.cache?.read ?? item.input ?? 0,
+      write: item.cache?.write ?? item.input ?? 0,
     },
   }))
 }
@@ -239,7 +242,15 @@ export default Plugin.define({
           let apiKey = request.apiKey
           if (!apiKey && provider) apiKey = await savedKey(provider)
           const format: DiscoveryFormat = request.format ?? "openai"
-          return { models: await discoverModels(request.baseURL, apiKey, format, provider?.headers) }
+          const result = await discoverModelsWithPayloads(
+            request.baseURL,
+            apiKey,
+            format,
+            provider?.headers,
+            undefined,
+            request.providerID,
+          )
+          return { models: result.models, warnings: result.warnings }
         } catch (error) {
           return rpcContext.error("discovery_failed", String(error), { message: String(error) })
         }

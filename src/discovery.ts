@@ -1,6 +1,48 @@
-import type { DiscoveredModel, DiscoveryFormat, ModelCapabilities, ModelCost, ModelLimit, ModelVariant } from "./rpc.js"
+import type { DiscoveredModel, DiscoveryFormat, ModelCapabilities, ModelCost, ModelDefinition, ModelLimit, ModelVariant } from "./rpc.js"
 
 type RecordValue = Record<string, unknown>
+
+const MAX_PAGES = 50
+const chatModes = new Set(["chat", "responses"])
+
+export type CatalogModelInfo = {
+  name?: string
+  type?: string
+  family?: string
+  capabilities?: {
+    tools?: boolean
+    freeform?: string[]
+    input?: string[]
+    output?: string[]
+    temperature?: boolean
+    reasoning?: ModelCapabilities["reasoning"]
+  }
+  limit?: {
+    context?: number
+    input?: number
+    output?: number
+  }
+  variants?: {
+    id: string
+    settings?: Record<string, unknown>
+    headers?: Record<string, string>
+    body?: Record<string, unknown>
+  }[]
+}
+
+type CatalogSnapshot = ReadonlyMap<string, ReadonlyMap<string, CatalogModelInfo>>
+
+const MODELS_DEV_CATALOG_URL = "https://models.dev/api.json"
+// models.dev's IDs for the provider names gateways put before a model ID, where they differ.
+const CATALOG_ALIASES: Record<string, string> = {
+  bedrock: "amazon-bedrock",
+  fireworks: "fireworks-ai",
+  gemini: "google",
+  "opencode-zen": "opencode",
+  vertex: "google-vertex",
+}
+// When the catalog a model ID names doesn't know it, its maker's entry has the limits and capabilities.
+const CATALOG_MAKERS = ["openai", "anthropic", "google", "xai", "mistral", "deepseek"]
 
 function isRecord(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -51,22 +93,28 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : []
 }
 
-function limitFrom(context: number | undefined, output: number | undefined): ModelLimit | undefined {
-  if (context === undefined && output === undefined) return undefined
+function limitFrom(context: number | undefined, output: number | undefined, input?: number): ModelLimit | undefined {
+  if (context === undefined && output === undefined && input === undefined) return undefined
   return {
     ...(context !== undefined ? { context } : {}),
+    ...(input !== undefined ? { input } : {}),
     ...(output !== undefined ? { output } : {}),
   }
 }
 
 function costFrom(input: number | undefined, output: number | undefined, read?: number, write?: number): ModelCost | undefined {
   if (input === undefined && output === undefined) return undefined
+  // OpenCode's runtime cost model requires numeric cache prices and defaults missing ones
+  // to zero. Treating unreported cache pricing as free would understate usage cost, so
+  // conservatively fall back to the input price when the gateway does not report cache costs.
+  const fallback = input ?? 0
   return {
     input: input ?? 0,
     output: output ?? 0,
-    ...(read !== undefined || write !== undefined
-      ? { cache: { ...(read !== undefined ? { read } : {}), ...(write !== undefined ? { write } : {}) } }
-      : {}),
+    cache: {
+      read: read ?? fallback,
+      write: write ?? fallback,
+    },
   }
 }
 
@@ -77,15 +125,24 @@ function openRouterModel(entry: RecordValue): DiscoveredModel | undefined {
   const pricing = isRecord(entry.pricing) ? entry.pricing : {}
   const reasoning = isRecord(entry.reasoning) ? entry.reasoning : {}
   const supported = stringArray(entry.supported_parameters)
-  const inputModalities = stringArray(architecture.input_modalities)
+  const inputModalities = stringArray(architecture.input_modalities).map((modality) => modality === "file" ? "pdf" : modality)
   const outputModalities = stringArray(architecture.output_modalities)
   const capabilities: ModelCapabilities = {}
   if (inputModalities.length > 0) capabilities.input = inputModalities
   if (outputModalities.length > 0) capabilities.output = outputModalities
   if (supported.length > 0) capabilities.tools = supported.includes("tools") || supported.includes("tool_choice")
+  const efforts = effortList(reasoning.supported_efforts)
+  const reasoningRequested = supported.includes("reasoning") || supported.includes("reasoning_effort")
+  if (reasoningRequested || efforts !== undefined) {
+    capabilities.reasoning = {
+      supported: true,
+      ...(efforts && efforts.length > 0 ? { effort: efforts } : {}),
+    }
+  }
   const limit = limitFrom(
-    tokenLimit(entry.context_length ?? topProvider.context_length),
-    tokenLimit(topProvider.max_completion_tokens),
+    tokenLimit(entry.context_length ?? entry.max_input_tokens ?? topProvider.context_length),
+    tokenLimit(entry.max_output_tokens ?? entry.max_tokens ?? topProvider.max_completion_tokens),
+    tokenLimit(entry.max_input_tokens),
   )
   const cost = costFrom(
     costPerMillion(pricing.prompt),
@@ -93,17 +150,16 @@ function openRouterModel(entry: RecordValue): DiscoveredModel | undefined {
     costPerMillion(pricing.input_cache_read),
     costPerMillion(pricing.input_cache_write),
   )
-  const efforts = effortList(reasoning.supported_efforts)
   const defaultEffort = typeof reasoning.default_effort === "string" && efforts?.includes(reasoning.default_effort)
     ? reasoning.default_effort
     : undefined
   return {
     id: entry.id,
-    name: typeof entry.name === "string" && entry.name.trim() ? entry.name : entry.id,
+    ...(typeof entry.name === "string" && entry.name.trim() ? { name: entry.name } : {}),
     ...(limit ? { limit } : {}),
     ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
     ...(cost ? { cost } : {}),
-    ...(variantList(efforts) ? { variants: variantList(efforts) } : {}),
+    ...(variantList(efforts) !== undefined ? { variants: variantList(efforts) } : {}),
     ...(defaultEffort ? { settings: { reasoningEffort: defaultEffort } } : {}),
   }
 }
@@ -134,24 +190,37 @@ function liteLLMModel(entry: RecordValue): RawLiteLLMModel | undefined {
   }
 }
 
-function liteLLMDefinition(group: RawLiteLLMModel[]): DiscoveredModel {
+function liteLLMDefinition(group: RawLiteLLMModel[]): DiscoveredModel | undefined {
   const first = group[0]
+  const isChat = group.every((model) => {
+    const mode = model.info.mode
+    return typeof mode !== "string" || mode.length === 0 || chatModes.has(mode)
+  })
+  if (!isChat) return undefined
   const contexts = group.map((model) => tokenLimit(
-    model.info.max_input_tokens ?? model.info.max_context_length ?? model.info.context_window,
+    model.info.max_input_tokens ?? model.info.max_context_length ?? model.info.context_window ?? model.info.context_length,
   )).filter((value): value is number => value !== undefined)
+  const inputs = group.map((model) => tokenLimit(model.info.max_input_tokens)).filter((value): value is number => value !== undefined)
   const outputs = group.map((model) => tokenLimit(
-    model.info.max_output_tokens ?? model.info.max_tokens,
+    model.info.max_output_tokens ?? model.info.max_tokens ?? model.info.max_completion_tokens,
   )).filter((value): value is number => value !== undefined)
   const limit = limitFrom(
     contexts.length > 0 ? Math.min(...contexts) : undefined,
     outputs.length > 0 ? Math.min(...outputs) : undefined,
+    inputs.length > 0 ? Math.min(...inputs) : undefined,
   )
 
   const capabilities: ModelCapabilities = {}
   const toolFlags = group
     .map((model) => model.info.supports_function_calling)
     .filter((value): value is boolean => typeof value === "boolean")
-  if (toolFlags.length > 0) capabilities.tools = toolFlags.every(Boolean)
+  if (toolFlags.length > 0) capabilities.tools = toolFlags.length === group.length && toolFlags.every(Boolean)
+  const reasoningFlags = group
+    .map((model) => model.info.supports_reasoning)
+    .filter((value): value is boolean => typeof value === "boolean")
+  const reasoning = reasoningFlags.length === 0
+    ? undefined
+    : reasoningFlags.length === group.length && reasoningFlags.every(Boolean)
   const knowsInput = group.some((model) => (
     typeof model.info.supports_vision === "boolean"
     || typeof model.info.supports_audio_input === "boolean"
@@ -170,12 +239,20 @@ function liteLLMDefinition(group: RawLiteLLMModel[]): DiscoveredModel {
 
   const declaredEfforts = group.map((model) => model.efforts)
   const allDeclared = declaredEfforts.length > 0 && declaredEfforts.every((efforts) => efforts !== undefined)
-  const efforts = allDeclared ? intersectEfforts(declaredEfforts as string[][]) : undefined
+  const efforts = allDeclared
+    ? intersectEfforts((declaredEfforts as string[][]).map((values) => values.filter((value) => value !== "default")))
+    : undefined
+  if (reasoning !== undefined || efforts !== undefined) {
+    capabilities.reasoning = {
+      supported: reasoning === true || efforts !== undefined,
+      ...(efforts && efforts.length > 0 ? { effort: efforts } : {}),
+    }
+  }
   const defaults = group.map((model) => model.defaultEffort)
   const defaultEffort = defaults.length === group.length
     && defaults[0] !== undefined
     && defaults.every((value) => value === defaults[0])
-    && efforts?.includes(defaults[0])
+    && (efforts === undefined || efforts.includes(defaults[0]))
     ? defaults[0]
     : undefined
 
@@ -193,26 +270,220 @@ function liteLLMDefinition(group: RawLiteLLMModel[]): DiscoveredModel {
 
   return {
     id: first.id,
-    name: typeof first.entry.model_name === "string" ? first.entry.model_name : first.id,
+    ...(typeof first.entry.model_name === "string" && first.entry.model_name ? { name: first.entry.model_name } : {}),
     ...(limit ? { limit } : {}),
     ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
     ...(cost ? { cost } : {}),
-    ...(allDeclared && efforts !== undefined ? { variants: variantList(efforts) ?? [] } : {}),
+    ...(allDeclared && efforts !== undefined && reasoning !== false ? { variants: variantList(efforts) ?? [] } : {}),
     ...(defaultEffort ? { settings: { reasoningEffort: defaultEffort } } : {}),
   }
 }
 
+function liteLLMPlainModel(entry: unknown): DiscoveredModel | undefined {
+  if (typeof entry === "string") return entry ? { id: entry } : undefined
+  if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id) return undefined
+  if (typeof entry.mode === "string" && entry.mode.length > 0 && !chatModes.has(entry.mode)) return undefined
+  const limit = limitFrom(
+    tokenLimit(entry.context_length ?? entry.max_input_tokens ?? entry.max_context_length ?? entry.context_window ?? entry.context),
+    tokenLimit(entry.max_output_tokens ?? entry.max_tokens ?? entry.max_completion_tokens ?? entry.output),
+    tokenLimit(entry.max_input_tokens),
+  )
+  const reasoning = typeof entry.supports_reasoning === "boolean"
+    ? { supported: entry.supports_reasoning }
+    : undefined
+  return {
+    id: entry.id,
+    ...(typeof entry.name === "string" && entry.name.trim() ? { name: entry.name } : {}),
+    ...(limit ? { limit } : {}),
+    ...(reasoning ? { capabilities: { reasoning } } : {}),
+  }
+}
+
 function openAIModel(entry: unknown): DiscoveredModel | undefined {
-  if (typeof entry === "string") return entry ? { id: entry, name: entry } : undefined
+  if (typeof entry === "string") return entry ? { id: entry } : undefined
   if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id) return undefined
   const limit = limitFrom(
-    tokenLimit(entry.context_length ?? entry.context_window ?? entry.context),
-    tokenLimit(entry.max_output_tokens ?? entry.max_tokens ?? entry.output),
+    tokenLimit(entry.context_length ?? entry.max_model_len ?? entry.max_input_tokens ?? entry.context_window ?? entry.context),
+    tokenLimit(entry.max_output_tokens ?? entry.max_tokens ?? entry.max_completion_tokens ?? entry.output),
+    tokenLimit(entry.max_input_tokens),
   )
   return {
     id: entry.id,
-    name: typeof entry.name === "string" && entry.name.trim() ? entry.name : entry.id,
+    ...(typeof entry.name === "string" && entry.name.trim() ? { name: entry.name } : {}),
     ...(limit ? { limit } : {}),
+  }
+}
+
+function catalogModality(value: string): string {
+  if (value === "file" || value === "application/pdf") return "pdf"
+  const slash = value.indexOf("/")
+  if (slash === -1) return value
+  const kind = value.slice(0, slash)
+  return kind === "text" || kind === "image" || kind === "audio" || kind === "video" ? kind : value
+}
+
+function catalogReasoning(value: RecordValue): ModelCapabilities["reasoning"] | undefined {
+  if (typeof value.reasoning !== "boolean") return undefined
+  if (!value.reasoning) return { supported: false }
+  const options = Array.isArray(value.reasoning_options) ? value.reasoning_options : []
+  let toggle = false
+  let effort: string[] | undefined
+  let min: number | undefined
+  let max: number | undefined
+  for (const option of options) {
+    if (!isRecord(option)) continue
+    if (option.type === "toggle") toggle = true
+    if (option.type === "effort" && Array.isArray(option.values)) {
+      const values = option.values.filter(
+        (item): item is string => typeof item === "string" && item.length > 0 && item !== "default",
+      )
+      if (values.length > 0) effort = [...new Set([...(effort ?? []), ...values])]
+    }
+    if (option.type === "budget_tokens") {
+      if (typeof option.min === "number" && Number.isFinite(option.min)) min = option.min
+      if (typeof option.max === "number" && Number.isFinite(option.max)) max = option.max
+    }
+  }
+  return {
+    supported: true,
+    ...(toggle ? { toggle: true } : {}),
+    ...(effort?.length ? { effort } : {}),
+    ...(min !== undefined || max !== undefined
+      ? { budget: { ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}) } }
+      : {}),
+  }
+}
+
+function modelsDevModel(value: unknown): CatalogModelInfo | undefined {
+  if (!isRecord(value)) return undefined
+  const capabilities: NonNullable<CatalogModelInfo["capabilities"]> = {}
+  if (typeof value.tool_call === "boolean") capabilities.tools = value.tool_call
+  if (typeof value.temperature === "boolean") capabilities.temperature = value.temperature
+  if (isRecord(value.modalities)) {
+    const input = [...new Set(stringArray(value.modalities.input).map(catalogModality))]
+    const output = [...new Set(stringArray(value.modalities.output).map(catalogModality))]
+    if (input.length > 0) capabilities.input = input
+    if (output.length > 0) capabilities.output = output
+  }
+  const reasoning = catalogReasoning(value)
+  if (reasoning) capabilities.reasoning = reasoning
+  const limit: CatalogModelInfo["limit"] = {}
+  if (isRecord(value.limit)) {
+    const context = tokenLimit(value.limit.context)
+    const input = tokenLimit(value.limit.input)
+    const output = tokenLimit(value.limit.output)
+    if (context !== undefined) limit.context = context
+    if (input !== undefined) limit.input = input
+    if (output !== undefined) limit.output = output
+  }
+  const variants = reasoning?.supported && reasoning.effort ? variantList(reasoning.effort) : undefined
+  return {
+    ...(typeof value.name === "string" && value.name ? { name: value.name } : {}),
+    ...(typeof value.type === "string" && value.type ? { type: value.type } : {}),
+    ...(typeof value.family === "string" && value.family ? { family: value.family } : {}),
+    ...(Object.keys(limit).length > 0 ? { limit } : {}),
+    ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
+    ...(variants?.length ? { variants } : {}),
+  }
+}
+
+async function fetchModelsDevCatalog(): Promise<CatalogSnapshot> {
+  const response = await fetch(MODELS_DEV_CATALOG_URL, {
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!response.ok) {
+    throw new Error(`GET ${MODELS_DEV_CATALOG_URL} returned HTTP ${response.status} ${response.statusText}`)
+  }
+  const payload: unknown = await response.json()
+  if (!isRecord(payload)) throw new Error("models.dev catalog response is not an object")
+  const snapshot = new Map<string, Map<string, CatalogModelInfo>>()
+  for (const [providerID, provider] of Object.entries(payload)) {
+    if (!isRecord(provider) || !isRecord(provider.models)) continue
+    const models = new Map<string, CatalogModelInfo>()
+    for (const [modelID, model] of Object.entries(provider.models)) {
+      const info = modelsDevModel(model)
+      if (!info) continue
+      models.set(modelID, info)
+      if (isRecord(model) && typeof model.id === "string" && model.id) models.set(model.id, info)
+    }
+    if (models.size > 0) snapshot.set(providerID, models)
+  }
+  return snapshot
+}
+
+let catalogPromise: Promise<CatalogSnapshot> | undefined
+
+function loadCatalog(): Promise<CatalogSnapshot> {
+  if (!catalogPromise) {
+    catalogPromise = fetchModelsDevCatalog().catch((error: unknown) => {
+      catalogPromise = undefined
+      throw error
+    })
+  }
+  return catalogPromise
+}
+
+function findCatalogModel(catalog: CatalogSnapshot, id: string, self: string | undefined): CatalogModelInfo | undefined {
+  const slash = id.indexOf("/")
+  const prefix = slash > 0 && !id.startsWith("@") ? id.slice(0, slash) : undefined
+  const bare = slash > 0 ? id.slice(slash + 1) : id
+  const own = prefix ? (CATALOG_ALIASES[prefix] ?? prefix) : undefined
+  const catalogs = [...(own ? [own] : []), ...CATALOG_MAKERS.filter((maker) => maker !== own)].filter((item) => item !== self)
+  for (const candidate of [id, bare]) {
+    for (const catalogID of catalogs) {
+      const model = catalog.get(catalogID)?.get(candidate)
+      if (model) return model
+    }
+  }
+  return undefined
+}
+
+function catalogDefinition(info: CatalogModelInfo): ModelDefinition {
+  const definition: ModelDefinition = {}
+  if (info.name) definition.name = info.name
+  if (info.type) definition.type = info.type
+  if (info.family) definition.family = info.family
+  const limit: ModelLimit = {}
+  if (tokenLimit(info.limit?.context) !== undefined) limit.context = tokenLimit(info.limit?.context)
+  if (tokenLimit(info.limit?.input) !== undefined) limit.input = tokenLimit(info.limit?.input)
+  if (tokenLimit(info.limit?.output) !== undefined) limit.output = tokenLimit(info.limit?.output)
+  if (Object.keys(limit).length > 0) definition.limit = limit
+  const capabilities: ModelCapabilities = {}
+  if (typeof info.capabilities?.tools === "boolean") capabilities.tools = info.capabilities.tools
+  if (info.capabilities?.freeform) capabilities.freeform = [...info.capabilities.freeform]
+  if (info.capabilities?.input) capabilities.input = [...info.capabilities.input]
+  if (info.capabilities?.output) capabilities.output = [...info.capabilities.output]
+  if (typeof info.capabilities?.temperature === "boolean") capabilities.temperature = info.capabilities.temperature
+  if (info.capabilities?.reasoning) capabilities.reasoning = info.capabilities.reasoning
+  if (Object.keys(capabilities).length > 0) definition.capabilities = capabilities
+  if (info.variants?.length) {
+    definition.variants = info.variants.map((variant) => ({
+      id: String(variant.id),
+      ...(variant.settings ? { settings: variant.settings } : {}),
+      ...(variant.headers ? { headers: variant.headers } : {}),
+      ...(variant.body ? { body: variant.body } : {}),
+    }))
+  }
+  return definition
+}
+
+function enrichWithCatalog(model: DiscoveredModel, catalog: CatalogSnapshot, providerID: string | undefined): DiscoveredModel | undefined {
+  const known = findCatalogModel(catalog, model.id, providerID)
+  if (!known) return model
+  if (known.type !== undefined && known.type !== "chat") return undefined
+  const base = catalogDefinition(known)
+  const limit = base.limit || model.limit ? { ...(base.limit ?? {}), ...(model.limit ?? {}) } : undefined
+  const capabilities = base.capabilities || model.capabilities
+    ? { ...(base.capabilities ?? {}), ...(model.capabilities ?? {}) }
+    : undefined
+  const variants = model.variants !== undefined ? model.variants : base.variants
+  return {
+    ...base,
+    ...model,
+    ...(limit ? { limit } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(variants !== undefined ? { variants } : {}),
   }
 }
 
@@ -229,6 +500,14 @@ export function discoveryURL(baseURL: string, format: DiscoveryFormat): URL {
   return url
 }
 
+function liteLLMListedURL(baseURL: string): URL {
+  const url = new URL(baseURL)
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Endpoint must use HTTP or HTTPS")
+  const basePath = url.pathname.replace(/\/+$/, "")
+  url.pathname = `${basePath}/models`
+  return url
+}
+
 export type DiscoveryResponse = {
   status: number
   statusText: string
@@ -238,6 +517,43 @@ export type DiscoveryResponse = {
 export type DiscoveryResult = {
   models: DiscoveredModel[]
   payloads: unknown[]
+  warnings: string[]
+}
+
+class HttpStatusError extends Error {
+  readonly status: number
+
+  constructor(url: URL, status: number, statusText: string) {
+    super(`GET ${url} returned HTTP ${status} ${statusText}`)
+    this.status = status
+  }
+}
+
+function isTransientDiscoveryError(error: unknown): boolean {
+  if (error instanceof HttpStatusError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500
+  }
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "TypeError")
+}
+
+async function fetchPayload(
+  url: URL,
+  headers: Record<string, string>,
+  onResponse?: (response: DiscoveryResponse) => void,
+): Promise<unknown> {
+  const response = await fetch(url, {
+    headers,
+    signal: AbortSignal.timeout(15_000),
+  })
+  onResponse?.({ status: response.status, statusText: response.statusText, url: url.toString() })
+  if (!response.ok) throw new HttpStatusError(url, response.status, response.statusText)
+  return response.json()
+}
+
+function entriesFromPayload(payload: unknown): unknown[] {
+  const entries = Array.isArray(payload) ? payload : isRecord(payload) && Array.isArray(payload.data) ? payload.data : undefined
+  if (!entries) throw new Error("The endpoint response is not a compatible model list (expected a data array)")
+  return entries
 }
 
 export async function discoverModelsWithPayloads(
@@ -246,33 +562,48 @@ export async function discoverModelsWithPayloads(
   format: DiscoveryFormat = "openai",
   providerHeaders: Record<string, string> = {},
   onResponse?: (response: DiscoveryResponse) => void,
+  providerID?: string,
 ): Promise<DiscoveryResult> {
   try {
     const models: DiscoveredModel[] = []
+    const seenModels = new Set<string>()
     const payloads: unknown[] = []
-    let nextURL = discoveryURL(baseURL, format)
-    const seenPages = new Set<string>()
-    while (true) {
-      if (seenPages.has(nextURL.toString())) break
-      seenPages.add(nextURL.toString())
-      const response = await fetch(nextURL, {
-        headers: { ...providerHeaders, ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
-        signal: AbortSignal.timeout(15_000),
-      })
-      onResponse?.({ status: response.status, statusText: response.statusText, url: nextURL.toString() })
-      if (!response.ok) throw new Error(`GET ${nextURL} returned HTTP ${response.status} ${response.statusText}`)
+    const warnings: string[] = []
+    const headers = { ...providerHeaders, ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) }
+    const catalogPromise = loadCatalog().then(
+      (snapshot) => ({ snapshot }),
+      (error: unknown) => ({ error }),
+    )
+    const pushModel = (model: DiscoveredModel) => {
+      if (seenModels.has(model.id)) return
+      seenModels.add(model.id)
+      models.push(model)
+    }
 
-      const payload: unknown = await response.json()
-      payloads.push(payload)
-      const entries = Array.isArray(payload) ? payload : isRecord(payload) && Array.isArray(payload.data) ? payload.data : undefined
-      if (!entries) throw new Error("The endpoint response is not a compatible model list (expected a data array)")
-      if (format === "openrouter") {
-        for (const entry of entries) {
-          if (!isRecord(entry)) continue
-          const model = openRouterModel(entry)
-          if (model) models.push(model)
+    if (format === "litellm") {
+      const primaryURL = discoveryURL(baseURL, format)
+      const fallback = async (reason: string) => {
+        const listedURL = liteLLMListedURL(baseURL)
+        try {
+          const payload = await fetchPayload(listedURL, headers, onResponse)
+          payloads.push(payload)
+          const entries = entriesFromPayload(payload)
+          for (const entry of entries) {
+            const model = liteLLMPlainModel(entry)
+            if (model) pushModel(model)
+          }
+          warnings.push(`LiteLLM model info failed (${reason}); fell back to ${listedURL.pathname}.`)
+        } catch (fallbackError) {
+          const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+          throw new Error(`LiteLLM model info failed (${reason}); fallback ${listedURL.pathname} failed: ${fallbackMessage}`)
         }
-      } else if (format === "litellm") {
+      }
+
+      let fallbackReason: string | undefined
+      try {
+        const payload = await fetchPayload(primaryURL, headers, onResponse)
+        payloads.push(payload)
+        const entries = entriesFromPayload(payload)
         const groups = new Map<string, RawLiteLLMModel[]>()
         for (const entry of entries) {
           if (!isRecord(entry)) continue
@@ -282,21 +613,103 @@ export async function discoverModelsWithPayloads(
           group.push(model)
           groups.set(model.id, group)
         }
-        for (const group of groups.values()) models.push(liteLLMDefinition(group))
-      } else {
-        for (const entry of entries) {
-          const model = openAIModel(entry)
-          if (model) models.push(model)
+        if (entries.length > 0 && groups.size === 0) {
+          fallbackReason = "unexpected model info response"
+        } else {
+          for (const group of groups.values()) {
+            const model = liteLLMDefinition(group)
+            if (model) pushModel(model)
+          }
         }
+      } catch (error) {
+        if (isTransientDiscoveryError(error)) throw error
+        fallbackReason = error instanceof Error ? error.message : String(error)
       }
+      if (fallbackReason !== undefined) await fallback(fallbackReason)
+    } else {
+      const origin = new URL(baseURL).origin
+      let nextURL = discoveryURL(baseURL, format)
+      const seenPages = new Set<string>()
+      const seenListed = new Set<string>()
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        if (seenPages.has(nextURL.toString())) break
+        seenPages.add(nextURL.toString())
+        const payload = await fetchPayload(nextURL, headers, onResponse)
+        payloads.push(payload)
+        const entries = entriesFromPayload(payload)
+        let added = false
+        const addListed = (model: DiscoveredModel | undefined) => {
+          if (!model || seenListed.has(model.id)) return
+          seenListed.add(model.id)
+          added = true
+          pushModel(model)
+        }
+        if (format === "openrouter") {
+          for (const entry of entries) {
+            if (!isRecord(entry)) continue
+            addListed(openRouterModel(entry))
+          }
+        } else {
+          for (const entry of entries) {
+            addListed(openAIModel(entry))
+          }
+        }
+        if (!added) break
 
-      if (format !== "openai" || !isRecord(payload) || payload.has_more !== true || typeof payload.last_id !== "string" || !payload.last_id) break
-      const pageURL = new URL(nextURL)
-      pageURL.searchParams.set("after", payload.last_id)
-      nextURL = pageURL
+        if (format === "openrouter") {
+          const nextPageToken = isRecord(payload) && typeof payload.next_page_token === "string" && payload.next_page_token
+            ? payload.next_page_token
+            : undefined
+          if (nextPageToken) {
+            const pageURL = new URL(nextURL)
+            pageURL.searchParams.set("page_token", nextPageToken)
+            nextURL = pageURL
+            continue
+          }
+          const links = isRecord(payload) && isRecord(payload.links) ? payload.links : undefined
+          const nextLink = typeof links?.next === "string" && links.next ? links.next : undefined
+          if (!nextLink) break
+          const pageURL = new URL(nextLink, nextURL)
+          if (pageURL.origin !== origin) break
+          nextURL = pageURL
+          continue
+        }
+
+        if (!isRecord(payload) || payload.has_more !== true) break
+        let cursor = typeof payload.last_id === "string" && payload.last_id ? payload.last_id : undefined
+        if (!cursor) {
+          for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const entry = entries[index]
+            if (typeof entry === "string" && entry) {
+              cursor = entry
+              break
+            }
+            if (isRecord(entry) && typeof entry.id === "string" && entry.id) {
+              cursor = entry.id
+              break
+            }
+          }
+        }
+        if (!cursor) break
+        const pageURL = new URL(nextURL)
+        pageURL.searchParams.set("after", cursor)
+        nextURL = pageURL
+      }
     }
-    if (models.length === 0) throw new Error("The endpoint returned no usable model IDs")
-    return { models, payloads }
+
+    const catalogResult = await catalogPromise
+    if ("error" in catalogResult) {
+      const message = catalogResult.error instanceof Error ? catalogResult.error.message : String(catalogResult.error)
+      warnings.push(`models.dev catalog unavailable; model metadata was not enriched (${message}).`)
+    }
+    const enrichedModels = "snapshot" in catalogResult
+      ? models.flatMap((model) => {
+          const enriched = enrichWithCatalog(model, catalogResult.snapshot, providerID)
+          return enriched ? [enriched] : []
+        })
+      : models
+    if (enrichedModels.length === 0) throw new Error("The endpoint returned no usable model IDs")
+    return { models: enrichedModels, payloads, warnings }
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new Error("Model discovery timed out after 15 seconds")
@@ -313,7 +726,8 @@ export async function discoverModels(
   apiKey?: string,
   format: DiscoveryFormat = "openai",
   providerHeaders: Record<string, string> = {},
+  providerID?: string,
 ): Promise<DiscoveredModel[]> {
-  const result = await discoverModelsWithPayloads(baseURL, apiKey, format, providerHeaders)
+  const result = await discoverModelsWithPayloads(baseURL, apiKey, format, providerHeaders, undefined, providerID)
   return result.models
 }

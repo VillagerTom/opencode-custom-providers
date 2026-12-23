@@ -343,6 +343,10 @@ export const ProviderManager = Rpc.define({
               additionalProperties: false,
             },
           },
+          warnings: {
+            type: "array",
+            items: { type: "string" },
+          },
         },
         required: ["models"],
         additionalProperties: false,

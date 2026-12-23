@@ -225,8 +225,15 @@ export default Plugin.define({
           ...(options.apiKey ? { apiKey: options.apiKey } : {}),
           ...(options.providerID ? { providerID: options.providerID } : {}),
           format,
-        }) as unknown as { models: DiscoveredModel[] }
+        }) as unknown as { models: DiscoveredModel[]; warnings?: string[] }
         availableModels = result.models
+        if (result.warnings?.length) {
+          context.ui.toast.show({
+            title: "Discovery warning",
+            message: result.warnings.join("\n"),
+            variant: "warning",
+          })
+        }
       } catch (error) {
         context.ui.toast.show({ title: "Could not fetch models", message: errorMessage(error), variant: "error" })
         return

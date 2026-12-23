@@ -77,6 +77,7 @@ if (!keyCancelled && apiKey) {
         process.stderr.write(`HTTP ${status} ${statusText}\n`)
       },
     )
+    for (const warning of result.warnings) process.stderr.write(`Warning: ${warning}\n`)
     const output = FORMATTED
       ? result.models
       : result.payloads.length === 1
