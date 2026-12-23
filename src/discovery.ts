@@ -30,9 +30,13 @@ export type CatalogModelInfo = {
   }[]
 }
 
-type CatalogSnapshot = ReadonlyMap<string, ReadonlyMap<string, CatalogModelInfo>>
+type CatalogSnapshot = {
+  readonly providers: ReadonlyMap<string, ReadonlyMap<string, CatalogModelInfo>>
+  readonly canonical: ReadonlyMap<string, CatalogModelInfo>
+  readonly canonicalByBare: ReadonlyMap<string, CatalogModelInfo>
+}
 
-const MODELS_DEV_CATALOG_URL = "https://models.dev/api.json"
+const MODELS_DEV_CATALOG_URL = "https://models.dev/catalog.json?type=all"
 // models.dev's IDs for the provider names gateways put before a model ID, where they differ.
 const CATALOG_ALIASES: Record<string, string> = {
   bedrock: "amazon-bedrock",
@@ -397,19 +401,79 @@ async function fetchModelsDevCatalog(): Promise<CatalogSnapshot> {
   }
   const payload: unknown = await response.json()
   if (!isRecord(payload)) throw new Error("models.dev catalog response is not an object")
-  const snapshot = new Map<string, Map<string, CatalogModelInfo>>()
-  for (const [providerID, provider] of Object.entries(payload)) {
-    if (!isRecord(provider) || !isRecord(provider.models)) continue
-    const models = new Map<string, CatalogModelInfo>()
-    for (const [modelID, model] of Object.entries(provider.models)) {
-      const info = modelsDevModel(model)
-      if (!info) continue
-      models.set(modelID, info)
-      if (isRecord(model) && typeof model.id === "string" && model.id) models.set(model.id, info)
+  const providers = new Map<string, Map<string, CatalogModelInfo>>()
+  const labModels = new Map<string, { info: CatalogModelInfo; rank: number; key: string }>()
+  if (isRecord(payload.providers)) {
+    for (const [providerID, provider] of Object.entries(payload.providers)) {
+      if (!isRecord(provider) || !isRecord(provider.models)) continue
+      const models = new Map<string, CatalogModelInfo>()
+      for (const [modelID, model] of Object.entries(provider.models)) {
+        const info = modelsDevModel(model)
+        if (!info) continue
+        models.set(modelID, info)
+        const modelRecord = isRecord(model) ? model : undefined
+        if (modelRecord && typeof modelRecord.id === "string" && modelRecord.id) models.set(modelRecord.id, info)
+        const canonicalID = modelRecord && typeof modelRecord.canonical_model_id === "string"
+          ? modelRecord.canonical_model_id
+          : undefined
+        if (!canonicalID) continue
+        const slash = canonicalID.indexOf("/")
+        const lab = slash > 0 && !canonicalID.startsWith("@") ? canonicalID.slice(0, slash) : undefined
+        // Only the model maker's own provider catalog describes the maker's own aliases
+        // and provider-specific metadata. Other providers describe their own routing.
+        if (lab !== providerID) continue
+        const bare = slash > 0 ? canonicalID.slice(slash + 1) : canonicalID
+        const recordID = modelRecord && typeof modelRecord.id === "string" ? modelRecord.id : ""
+        const rank = modelID === canonicalID || recordID === canonicalID
+          ? 0
+          : modelID === bare || recordID === bare
+            ? 1
+            : 2
+        const existing = labModels.get(canonicalID)
+        if (!existing || rank < existing.rank || (rank === existing.rank && modelID < existing.key)) {
+          labModels.set(canonicalID, { info, rank, key: modelID })
+        }
+      }
+      if (models.size > 0) providers.set(providerID, models)
     }
-    if (models.size > 0) snapshot.set(providerID, models)
   }
-  return snapshot
+  const canonical = new Map<string, CatalogModelInfo>()
+  const canonicalByBare = new Map<string, CatalogModelInfo>()
+  if (isRecord(payload.models)) {
+    for (const [modelID, model] of Object.entries(payload.models)) {
+      let info = modelsDevModel(model)
+      if (!info) continue
+      // Canonical models are provider-agnostic and lack provider-specific details such as
+      // reasoning options. Enrich them only from the same-named lab provider entry linked
+      // back through canonical_model_id.
+      const labInfo = labModels.get(modelID)?.info
+      if (labInfo) {
+        const capabilities = info.capabilities || labInfo.capabilities
+          ? { ...(info.capabilities ?? {}), ...(labInfo.capabilities ?? {}) }
+          : undefined
+        const limit = info.limit || labInfo.limit
+          ? { ...(info.limit ?? {}), ...(labInfo.limit ?? {}) }
+          : undefined
+        info = {
+          ...info,
+          ...(labInfo.name ? { name: labInfo.name } : {}),
+          ...(labInfo.type ? { type: labInfo.type } : {}),
+          ...(labInfo.family ? { family: labInfo.family } : {}),
+          ...(limit ? { limit } : {}),
+          ...(capabilities ? { capabilities } : {}),
+          ...(labInfo.variants ? { variants: labInfo.variants } : {}),
+        }
+      }
+      canonical.set(modelID, info)
+      if (isRecord(model) && typeof model.id === "string" && model.id) canonical.set(model.id, info)
+      const slash = modelID.indexOf("/")
+      if (slash > 0) {
+        const bare = modelID.slice(slash + 1)
+        if (!canonicalByBare.has(bare)) canonicalByBare.set(bare, info)
+      }
+    }
+  }
+  return { providers, canonical, canonicalByBare }
 }
 
 let catalogPromise: Promise<CatalogSnapshot> | undefined
@@ -432,9 +496,15 @@ function findCatalogModel(catalog: CatalogSnapshot, id: string, self: string | u
   const catalogs = [...(own ? [own] : []), ...CATALOG_MAKERS.filter((maker) => maker !== own)].filter((item) => item !== self)
   for (const candidate of [id, bare]) {
     for (const catalogID of catalogs) {
-      const model = catalog.get(catalogID)?.get(candidate)
+      const model = catalog.providers.get(catalogID)?.get(candidate)
       if (model) return model
     }
+  }
+  // Some models (such as new DeepSeek releases) only exist as provider-agnostic canonical
+  // models under models.dev's lab/model IDs, not in the provider catalogs matched above.
+  for (const candidate of [id, bare]) {
+    const model = catalog.canonical.get(candidate) ?? catalog.canonicalByBare.get(candidate)
+    if (model) return model
   }
   return undefined
 }
