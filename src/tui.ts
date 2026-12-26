@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import { ProviderManager, type DiscoveredModel, type DiscoveryFormat, type ModelDefinition, type ProviderDefinition } from "./rpc.js"
 import { modelDefinitionError } from "./model.js"
-import { successCheckWithColor } from "./gutter.tsx"
+import { blankGutter, successCheckWithColor } from "./gutter.tsx"
 import { promptMultiline } from "./multiline-editor-dialog.js"
 
 type SelectOption<Value> = {
@@ -140,6 +140,21 @@ export default Plugin.define({
   setup(context) {
     const manager = context.client.rpc(ProviderManager)
     const select = context.ui.dialog.select as unknown as FlexibleSelect
+    let finishSelection: (() => void) | undefined
+
+    context.keymap.layer(() => ({
+      mode: "modal",
+      priority: 1,
+      commands: [{
+        bind: "return",
+        title: "Submit",
+        group: "Dialog",
+        run: () => {
+          if (!finishSelection) return false
+          finishSelection()
+        },
+      }],
+    }))
 
     async function askField(options: {
       title: string
@@ -239,7 +254,9 @@ export default Plugin.define({
         return
       }
 
-      const selectedIDs = await selectModels(context, availableModels, [...models.keys()])
+      const selectedIDs = await selectModels(context, availableModels, [...models.keys()], (submit) => {
+        finishSelection = submit
+      })
       if (selectedIDs === undefined) return
       const selected = new Set(selectedIDs)
       for (const model of availableModels) {
@@ -636,6 +653,7 @@ async function selectModels(
   context: Context,
   models: DiscoveredModel[],
   initialSelected: readonly string[] = [],
+  registerSubmit?: (submit: (() => void) | undefined) => void,
 ): Promise<string[] | undefined> {
   const select = context.ui.dialog.select as unknown as FlexibleSelect
   const includedGutter = () => successCheckWithColor(context.theme.text.feedback.success.base)
@@ -650,45 +668,56 @@ async function selectModels(
   while (true) {
     let submitted = false
     let toggled = false
-    const result = await select<string>({
-      title: `Select models · ${selected.size} selected`,
-      placeholder: "Search available models",
-      ...(focus ? { current: focus } : {}),
-      options: models.map((model) => ({
-        title: model.name ?? model.id,
-        value: model.id,
-        description: [
-          model.id,
-          model.modelID && model.modelID !== model.id ? `API ID: ${model.modelID}` : undefined,
-        ].filter(Boolean).join(" · "),
-        searchText: `${model.id} ${model.modelID ?? model.id} ${model.name ?? ""}`,
-        footer: modelFooter(model),
-        ...(selected.has(model.id) ? { gutter: includedGutter } : {}),
-      })),
-      actions: [
-        {
-          bind: "space",
-          title: "Toggle",
-          onTrigger: (id) => {
-            toggle(id)
-            toggled = true
-            context.ui.dialog.clear()
+    const submit = () => {
+      submitted = true
+      context.ui.dialog.clear()
+    }
+    registerSubmit?.(submit)
+    let result: string | undefined
+    try {
+      result = await select<string>({
+        title: `Select models · ${selected.size} selected`,
+        placeholder: "Search available models",
+        ...(focus ? { current: focus } : {}),
+        options: models.map((model) => ({
+          title: model.name ?? model.id,
+          value: model.id,
+          description: [
+            model.id,
+            model.modelID && model.modelID !== model.id ? `API ID: ${model.modelID}` : undefined,
+          ].filter(Boolean).join(" · "),
+          searchText: `${model.id} ${model.modelID ?? model.id} ${model.name ?? ""}`,
+          footer: modelFooter(model),
+          gutter: selected.has(model.id) ? includedGutter : blankGutter,
+        })),
+        actions: [
+          {
+            bind: "space",
+            title: "Toggle",
+            onTrigger: (id) => {
+              toggle(id)
+              toggled = true
+              context.ui.dialog.clear()
+            },
           },
-        },
-        {
-          bind: "return",
-          title: "Use selected",
-          side: "right",
-          selection: "none",
-          onTrigger: () => {
-            submitted = true
-            context.ui.dialog.clear()
+          {
+            bind: "return",
+            title: "Submit",
+            side: "right",
+            selection: "none",
+            onTrigger: submit,
           },
-        },
-      ],
-    })
-    if (submitted || result !== undefined) return [...selected]
+        ],
+      })
+    } finally {
+      registerSubmit?.(undefined)
+    }
+    if (submitted) return [...selected]
+    if (result !== undefined) {
+      toggle(result)
+      continue
+    }
     if (toggled) continue
-    if (result === undefined) return undefined
+    return undefined
   }
 }
