@@ -122,6 +122,17 @@ function costFrom(input: number | undefined, output: number | undefined, read?: 
   }
 }
 
+function hasOpenRouterFields(entry: RecordValue): boolean {
+  return (
+    isRecord(entry.architecture)
+    || isRecord(entry.pricing)
+    || isRecord(entry.top_provider)
+    || isRecord(entry.reasoning)
+    || Array.isArray(entry.supported_parameters)
+    || entry.per_request_limits !== undefined
+  )
+}
+
 function openRouterModel(entry: RecordValue): DiscoveredModel | undefined {
   if (typeof entry.id !== "string" || !entry.id) return undefined
   const topProvider = isRecord(entry.top_provider) ? entry.top_provider : {}
@@ -662,7 +673,7 @@ export async function discoverModelsWithPayloads(
             const model = liteLLMPlainModel(entry)
             if (model) pushModel(model)
           }
-          warnings.push(`LiteLLM model info failed (${reason}); fell back to ${listedURL.pathname}.`)
+          warnings.push(`LiteLLM model info failed (${reason}); falling back to ${listedURL.pathname}.`)
         } catch (fallbackError) {
           const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
           throw new Error(`LiteLLM model info failed (${reason}); fallback ${listedURL.pathname} failed: ${fallbackMessage}`)
@@ -699,6 +710,7 @@ export async function discoverModelsWithPayloads(
     } else {
       const origin = new URL(baseURL).origin
       let nextURL = discoveryURL(baseURL, format)
+      let effectiveFormat = format
       const seenPages = new Set<string>()
       const seenListed = new Set<string>()
       for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -707,6 +719,13 @@ export async function discoverModelsWithPayloads(
         const payload = await fetchPayload(nextURL, headers, onResponse)
         payloads.push(payload)
         const entries = entriesFromPayload(payload)
+        if (effectiveFormat === "openrouter" && entries.length > 0) {
+          const records = entries.filter(isRecord)
+          if (records.length === 0 || !records.some(hasOpenRouterFields)) {
+            effectiveFormat = "openai"
+            warnings.push("The model catalog has no OpenRouter metadata fields; falling back to OpenAI-compatible parsing.")
+          }
+        }
         let added = false
         const addListed = (model: DiscoveredModel | undefined) => {
           if (!model || seenListed.has(model.id)) return
@@ -714,7 +733,7 @@ export async function discoverModelsWithPayloads(
           added = true
           pushModel(model)
         }
-        if (format === "openrouter") {
+        if (effectiveFormat === "openrouter") {
           for (const entry of entries) {
             if (!isRecord(entry)) continue
             addListed(openRouterModel(entry))
@@ -726,7 +745,7 @@ export async function discoverModelsWithPayloads(
         }
         if (!added) break
 
-        if (format === "openrouter") {
+        if (effectiveFormat === "openrouter") {
           const nextPageToken = isRecord(payload) && typeof payload.next_page_token === "string" && payload.next_page_token
             ? payload.next_page_token
             : undefined
