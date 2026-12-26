@@ -31,6 +31,12 @@
 - Canonical-only matches enrich only from the same-named lab provider via `canonical_model_id`; never borrow provider-specific metadata from other providers.
 - Missing cache prices are intentionally filled with the input price (not zero) in both discovery and `normalizeCost`, because the runtime requires numeric cache costs. Keep this conservative fallback.
 
+## Versioning
+When releasing a new version, follow these steps in order:
+1. Update all relevant metadata fields: bump `version` in `package.json` (and any other metadata that carries the release version; do not touch `pnpm-lock.yaml` unless dependencies also change). Run `pnpm typecheck` and confirm it still passes.
+2. Prepare the release commit with the exact title `chore: bump version to <version>`. Its body must summarize every change made since the previous version (derive the list from `git log <previous-version>..HEAD`; exclude the version bump commit itself). Group entries by features / fixes / docs. Each entry must describe one *independent* change meaningful on its own relative to the previous version: an entry that only makes sense as part of a larger change (e.g. a follow-up fix or refinement to the same feature) must be merged into that feature's entry; features with overlapping semantics that mirror each other (e.g. export and import) are one entry. Present the commit and body to the user and wait for explicit approval before committing — do not commit, tag, or push without that approval.
+3. Once the user approves, create the release commit and then tag it with a lightweight tag pointing at that commit: `git tag v<version>` (no `-a` or `-s`, no annotation message). Verify the tag points at the release commit with `git tag --points-at HEAD`.
+
 ## TUI quirks
 - `context.ui.dialog.select` is cast to a local `FlexibleSelect` type because SDK typings are incomplete; keep option/action shapes aligned with `src/tui.ts`.
 - Multi-select models uses a loop that calls `dialog.clear()` and reopens the select; submit state is exposed via `registerSubmit` so the modal keymap layer's return binding works. Update both layers together if changing submission behavior.

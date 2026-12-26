@@ -1,6 +1,6 @@
 {
   "name": "opencode-custom-providers",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Configuration-driven custom model providers for OpenCode V2",
   "type": "module",
   "exports": {
