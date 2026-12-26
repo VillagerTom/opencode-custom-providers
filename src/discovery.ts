@@ -549,18 +549,75 @@ function catalogDefinition(info: CatalogModelInfo): ModelDefinition {
   return definition
 }
 
-function enrichWithCatalog(model: DiscoveredModel, catalog: CatalogSnapshot, providerID: string | undefined): DiscoveredModel | undefined {
+// How much authority the gateway's model list has over catalog metadata:
+// - full: the list is sparse (OpenAI, LiteLLM listed fallback), so the catalog fills
+//   limits, capabilities, and reasoning variants.
+// - fields: the list is structured (LiteLLM model info), so the catalog fills missing
+//   fields but never synthesizes reasoning variants.
+// - identity: the list is rich and route-specific (OpenRouter), so the catalog only
+//   supplies identity/display metadata and filters non-chat models.
+type EnrichmentStrategy = "full" | "fields" | "identity"
+
+type PendingModel = {
+  model: DiscoveredModel
+  strategy: EnrichmentStrategy
+}
+
+function mergeCatalogIdentity(model: DiscoveredModel, base: ModelDefinition): DiscoveredModel {
+  return {
+    ...(base.type !== undefined && model.type === undefined ? { type: base.type } : {}),
+    ...(base.family !== undefined && model.family === undefined ? { family: base.family } : {}),
+    ...(base.name !== undefined && model.name === undefined ? { name: base.name } : {}),
+    ...model,
+  }
+}
+
+function enrichWithCatalog(
+  model: DiscoveredModel,
+  catalog: CatalogSnapshot,
+  providerID: string | undefined,
+  strategy: EnrichmentStrategy,
+): DiscoveredModel | undefined {
   const known = findCatalogModel(catalog, model.id, providerID)
   if (!known) return model
   if (known.type !== undefined && known.type !== "chat") return undefined
   const base = catalogDefinition(known)
-  const limit = base.limit || model.limit ? { ...(base.limit ?? {}), ...(model.limit ?? {}) } : undefined
+  if (strategy === "identity") {
+    const merged = mergeCatalogIdentity(model, base)
+    const temperature = merged.capabilities?.temperature ?? base.capabilities?.temperature
+    if (temperature === undefined || merged.capabilities?.temperature !== undefined) return merged
+    return {
+      ...merged,
+      capabilities: {
+        ...(merged.capabilities ?? {}),
+        temperature,
+      },
+    }
+  }
+  // Gateway-reported limit fields are authoritative. Do not fill the remaining limit
+  // fields from the catalog when the gateway already gave a partial constraint set,
+  // since a missing output could otherwise exceed a smaller reported context.
+  const limit = model.limit ?? base.limit
   const capabilities = base.capabilities || model.capabilities
     ? { ...(base.capabilities ?? {}), ...(model.capabilities ?? {}) }
     : undefined
-  const variants = model.variants !== undefined ? model.variants : base.variants
+  if (strategy === "fields") {
+    return {
+      ...mergeCatalogIdentity(model, base),
+      ...(limit ? { limit } : {}),
+      ...(capabilities ? { capabilities } : {}),
+    }
+  }
+  const { variants: baseVariants, ...baseRest } = base
+  // Never borrow catalog reasoning variants when the gateway already described its
+  // reasoning behavior; the two sources can disagree on supported efforts.
+  const variants = model.variants !== undefined
+    ? model.variants
+    : model.capabilities?.reasoning !== undefined
+      ? undefined
+      : baseVariants
   return {
-    ...base,
+    ...baseRest,
     ...model,
     ...(limit ? { limit } : {}),
     ...(capabilities ? { capabilities } : {}),
@@ -646,7 +703,7 @@ export async function discoverModelsWithPayloads(
   providerID?: string,
 ): Promise<DiscoveryResult> {
   try {
-    const models: DiscoveredModel[] = []
+    const models: PendingModel[] = []
     const seenModels = new Set<string>()
     const payloads: unknown[] = []
     const warnings: string[] = []
@@ -655,10 +712,10 @@ export async function discoverModelsWithPayloads(
       (snapshot) => ({ snapshot }),
       (error: unknown) => ({ error }),
     )
-    const pushModel = (model: DiscoveredModel) => {
+    const pushModel = (model: DiscoveredModel, strategy: EnrichmentStrategy) => {
       if (seenModels.has(model.id)) return
       seenModels.add(model.id)
-      models.push(model)
+      models.push({ model, strategy })
     }
 
     if (format === "litellm") {
@@ -671,7 +728,7 @@ export async function discoverModelsWithPayloads(
           const entries = entriesFromPayload(payload)
           for (const entry of entries) {
             const model = liteLLMPlainModel(entry)
-            if (model) pushModel(model)
+            if (model) pushModel(model, "full")
           }
           warnings.push(`LiteLLM model info failed (${reason}); falling back to ${listedURL.pathname}.`)
         } catch (fallbackError) {
@@ -699,7 +756,7 @@ export async function discoverModelsWithPayloads(
         } else {
           for (const group of groups.values()) {
             const model = liteLLMDefinition(group)
-            if (model) pushModel(model)
+            if (model) pushModel(model, "fields")
           }
         }
       } catch (error) {
@@ -727,20 +784,20 @@ export async function discoverModelsWithPayloads(
           }
         }
         let added = false
-        const addListed = (model: DiscoveredModel | undefined) => {
+        const addListed = (model: DiscoveredModel | undefined, strategy: EnrichmentStrategy) => {
           if (!model || seenListed.has(model.id)) return
           seenListed.add(model.id)
           added = true
-          pushModel(model)
+          pushModel(model, strategy)
         }
         if (effectiveFormat === "openrouter") {
           for (const entry of entries) {
             if (!isRecord(entry)) continue
-            addListed(openRouterModel(entry))
+            addListed(openRouterModel(entry), hasOpenRouterFields(entry) ? "identity" : "full")
           }
         } else {
           for (const entry of entries) {
-            addListed(openAIModel(entry))
+            addListed(openAIModel(entry), "full")
           }
         }
         if (!added) break
@@ -792,11 +849,11 @@ export async function discoverModelsWithPayloads(
       warnings.push(`models.dev catalog unavailable; model metadata was not enriched (${message}).`)
     }
     const enrichedModels = "snapshot" in catalogResult
-      ? models.flatMap((model) => {
-          const enriched = enrichWithCatalog(model, catalogResult.snapshot, providerID)
+      ? models.flatMap(({ model, strategy }) => {
+          const enriched = enrichWithCatalog(model, catalogResult.snapshot, providerID, strategy)
           return enriched ? [enriched] : []
         })
-      : models
+      : models.map(({ model }) => model)
     if (enrichedModels.length === 0) throw new Error("The endpoint returned no usable model IDs")
     return { models: enrichedModels, payloads, warnings }
   } catch (error) {

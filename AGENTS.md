@@ -26,6 +26,9 @@
 - Formats: `openai` and `openrouter` hit `<baseURL>/models` (with pagination); `litellm` hits `/v1/model/info` and falls back to `<base>/models` on non-transient failures.
 - OpenRouter-format responses lacking all OpenRouter metadata fields warn and re-parse as OpenAI-compatible.
 - Enrichment fetches `https://models.dev/catalog.json?type=all`; catalog failure only adds a warning. Non-chat catalog `type` values cause the model to be dropped.
+- Enrichment strategy is per-source, not global: `full` (OpenAI, LiteLLM listed fallback, sparse OpenRouter entries) fills limits/capabilities/variants; `fields` (LiteLLM model info) fills missing limit/capability fields without catalog variants; `identity` (rich OpenRouter entries) only fills name/family/type/temperature and filters non-chat models.
+- Gateway-reported limits are authoritative: when any limit field is reported, do not fill remaining limit fields from the catalog. Do not borrow catalog variants when the gateway already described reasoning behavior.
+- Canonical-only matches enrich only from the same-named lab provider via `canonical_model_id`; never borrow provider-specific metadata from other providers.
 - Missing cache prices are intentionally filled with the input price (not zero) in both discovery and `normalizeCost`, because the runtime requires numeric cache costs. Keep this conservative fallback.
 
 ## TUI quirks
