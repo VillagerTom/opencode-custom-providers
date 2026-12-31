@@ -67,6 +67,8 @@ if (!keyCancelled && apiKey) {
     process.exit(1)
   }
 
+  process.stdout.write(`base_url: ${baseURL}\nformat: ${format}\nformatted: ${FORMATTED}\n---\n`)
+
   try {
     const result = await discoverModelsWithPayloads(
       endpoint.href,
@@ -83,7 +85,6 @@ if (!keyCancelled && apiKey) {
       : result.payloads.length === 1
         ? result.payloads[0]
         : result.payloads
-    process.stdout.write(`base_url: ${baseURL}\nformat: ${format}\nformatted: ${FORMATTED}\n---\n`)
     process.stdout.write(`${JSON.stringify(output, null, 2)}\n`)
   } catch (error) {
     const message = error instanceof Error ? error.message.replaceAll(endpoint.href, "[endpoint]") : "Unknown error"
