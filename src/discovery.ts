@@ -37,6 +37,9 @@ type CatalogSnapshot = {
 }
 
 const MODELS_DEV_CATALOG_URL = "https://models.dev/catalog.json?type=all"
+// Sub2API before v0.2.28 only serves the Codex manifest for client_version;
+// older download UIs hardcoded this version. Newer versions use format=codex.
+const LEGACY_CODEX_CLIENT_VERSION = "0.158.0"
 // models.dev's IDs for the provider names gateways put before a model ID, where they differ.
 const CATALOG_ALIASES: Record<string, string> = {
   bedrock: "amazon-bedrock",
@@ -326,6 +329,41 @@ function openAIModel(entry: unknown): DiscoveredModel | undefined {
     id: entry.id,
     ...(typeof entry.name === "string" && entry.name.trim() ? { name: entry.name } : {}),
     ...(limit ? { limit } : {}),
+  }
+}
+
+function codexModel(entry: unknown): DiscoveredModel | undefined {
+  if (!isRecord(entry) || typeof entry.slug !== "string" || !entry.slug.trim()) return undefined
+  if (typeof entry.visibility === "string" && entry.visibility !== "list") return undefined
+  const id = entry.slug.trim()
+  const limit = limitFrom(tokenLimit(entry.context_window ?? entry.max_context_window), undefined)
+  const capabilities: ModelCapabilities = {}
+  const modalities = [...new Set(stringArray(entry.input_modalities).map((modality) => modality === "file" ? "pdf" : modality))]
+  if (modalities.length > 0) {
+    capabilities.input = modalities
+    capabilities.output = ["text"]
+  }
+  const levels = Array.isArray(entry.supported_reasoning_levels)
+    ? entry.supported_reasoning_levels.flatMap((level) => {
+        if (typeof level === "string") return level ? [level] : []
+        if (!isRecord(level) || typeof level.effort !== "string" || !level.effort) return []
+        return [level.effort]
+      })
+    : []
+  const efforts = [...new Set(levels.filter((effort) => effort !== "default"))]
+  if (efforts.length > 0) capabilities.reasoning = { supported: true, effort: efforts }
+  const defaultEffort = typeof entry.default_reasoning_level === "string"
+    && entry.default_reasoning_level !== "none"
+    && efforts.includes(entry.default_reasoning_level)
+    ? entry.default_reasoning_level
+    : undefined
+  return {
+    id,
+    ...(typeof entry.display_name === "string" && entry.display_name.trim() ? { name: entry.display_name.trim() } : {}),
+    ...(limit ? { limit } : {}),
+    ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
+    ...(efforts.length > 0 ? { variants: variantList(efforts) ?? [] } : {}),
+    ...(defaultEffort ? { settings: { reasoningEffort: defaultEffort } } : {}),
   }
 }
 
@@ -635,6 +673,10 @@ export function discoveryURL(baseURL: string, format: DiscoveryFormat): URL {
   } else {
     url.pathname = basePath.endsWith("/models") ? basePath : `${basePath}/models`
   }
+  if (format === "sub2api") {
+    url.searchParams.delete("client_version")
+    url.searchParams.set("format", "codex")
+  }
   return url
 }
 
@@ -764,6 +806,45 @@ export async function discoverModelsWithPayloads(
         fallbackReason = error instanceof Error ? error.message : String(error)
       }
       if (fallbackReason !== undefined) await fallback(fallbackReason)
+    } else if (format === "sub2api") {
+      const url = discoveryURL(baseURL, format)
+      let payload: unknown
+      let primaryReason: string | undefined
+      try {
+        payload = await fetchPayload(url, headers, onResponse)
+        if (!isRecord(payload) || !Array.isArray(payload.models)) {
+          primaryReason = "response is not a Sub2API Codex model manifest (expected a models array)"
+        }
+      } catch (error) {
+        if (isTransientDiscoveryError(error)) throw error
+        primaryReason = error instanceof Error ? error.message : String(error)
+      }
+      if (primaryReason !== undefined) {
+        const fallbackURL = new URL(url)
+        fallbackURL.searchParams.delete("format")
+        fallbackURL.searchParams.set("client_version", LEGACY_CODEX_CLIENT_VERSION)
+        try {
+          payload = await fetchPayload(fallbackURL, headers, onResponse)
+        } catch (fallbackError) {
+          const message = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+          throw new Error(
+            `Sub2API discovery failed: ${url.pathname}${url.search} (${primaryReason}); legacy fallback ${fallbackURL.pathname}${fallbackURL.search} failed: ${message}`,
+          )
+        }
+        if (!isRecord(payload) || !Array.isArray(payload.models)) {
+          throw new Error(
+            `Sub2API discovery failed: ${url.pathname}${url.search} (${primaryReason}); legacy fallback ${fallbackURL.pathname}${fallbackURL.search} is not a Sub2API Codex model manifest (expected a models array)`,
+          )
+        }
+      }
+      if (!isRecord(payload) || !Array.isArray(payload.models)) {
+        throw new Error("The endpoint response is not a Sub2API Codex model manifest (expected a models array)")
+      }
+      payloads.push(payload)
+      for (const entry of payload.models) {
+        const model = codexModel(entry)
+        if (model) pushModel(model, "full")
+      }
     } else {
       const origin = new URL(baseURL).origin
       let nextURL = discoveryURL(baseURL, format)

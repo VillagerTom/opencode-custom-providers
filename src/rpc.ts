@@ -91,7 +91,7 @@ export type ProviderDefinition = {
   models: Record<string, ModelDefinition>
 }
 
-export type DiscoveryFormat = "openai" | "openrouter" | "litellm"
+export type DiscoveryFormat = "openai" | "openrouter" | "litellm" | "sub2api"
 
 export type DiscoveredModel = ModelDefinition & { id: string }
 
@@ -231,7 +231,7 @@ const modelSchema = {
   additionalProperties: false,
 }
 
-const discoveryFormats = ["openai", "openrouter", "litellm"] as const
+const discoveryFormats = ["openai", "sub2api", "openrouter", "litellm"] as const
 
 const providerSchema = {
   ...object,

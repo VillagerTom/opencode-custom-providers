@@ -12,7 +12,7 @@ function zenity(args: string[]): string {
 }
 
 function isDiscoveryFormat(value: string): value is DiscoveryFormat {
-  return value === "openai" || value === "openrouter" || value === "litellm"
+  return value === "openai" || value === "sub2api" || value === "openrouter" || value === "litellm"
 }
 
 let baseURL: string
@@ -48,14 +48,14 @@ if (!keyCancelled && apiKey) {
       "--title=Test model endpoint",
       "--text=Choose the gateway model list format",
       "--add-combo=Format",
-      "--combo-values=openai|openrouter|litellm",
+      "--combo-values=openai|sub2api|openrouter|litellm",
     ])
   } catch {
     process.stderr.write("Format selection cancelled. No request was sent.\n")
     process.exit(1)
   }
   if (!isDiscoveryFormat(format)) {
-    process.stderr.write("Choose openai, openrouter, or litellm. No request was sent.\n")
+    process.stderr.write("Choose openai, sub2api, openrouter, or litellm. No request was sent.\n")
     process.exit(1)
   }
 

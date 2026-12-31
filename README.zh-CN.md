@@ -36,4 +36,4 @@ pnpm install
 pnpm typecheck
 ```
 
-在安装了 `zenity` 的 Linux 桌面环境中，`pnpm test:models` 可交互测试模型端点。脚本会询问 base URL、API key 和发现格式（`openai`、`openrouter` 或 `litellm`），使用与插件相同的发现路径和解析逻辑，将 HTTP 状态输出到错误流，并以格式化 JSON 输出原始响应；传入 `--formatted` 时改为输出经 discovery 格式转换后的模型；不会保存 key。
+在安装了 `zenity` 的 Linux 桌面环境中，`pnpm test:models` 可交互测试模型端点。脚本会询问 base URL、API key 和发现格式（`openai`、`sub2api`、`openrouter`、`litellm`），使用与插件相同的发现路径和解析逻辑，将 HTTP 状态输出到错误流，并以格式化 JSON 输出原始响应；传入 `--formatted` 时改为输出经 discovery 格式转换后的模型；不会保存 key。

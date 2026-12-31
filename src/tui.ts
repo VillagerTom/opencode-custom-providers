@@ -227,6 +227,7 @@ export default Plugin.define({
         placeholder: "Choose the gateway model list format",
         options: [
           { title: "OpenAI-compatible", value: "openai", description: `${options.baseURL}/models` },
+          { title: "Sub2API", value: "sub2api", description: "Sub2API Codex model catalog metadata" },
           { title: "OpenRouter", value: "openrouter", description: "OpenRouter model list metadata" },
           { title: "LiteLLM", value: "litellm", description: "LiteLLM /v1/model/info metadata" },
         ],
