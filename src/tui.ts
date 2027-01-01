@@ -442,6 +442,7 @@ export default Plugin.define({
       const packageChoice = await select<string>({
         title: `${verb} provider · API protocol`,
         placeholder: "Search API protocols",
+        current: isCustomPackage ? customValue : currentPackage,
         options: [
           ...RUNTIME_PACKAGES.map((item) => ({
             ...item,
