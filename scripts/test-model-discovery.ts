@@ -71,7 +71,7 @@ if (!keyCancelled && apiKey) {
 
   try {
     const result = await discoverModelsWithPayloads(
-      endpoint.href,
+      baseURL,
       apiKey,
       format,
       {},

@@ -11,10 +11,8 @@ export type CatalogModelInfo = {
   family?: string
   capabilities?: {
     tools?: boolean
-    freeform?: string[]
     input?: string[]
     output?: string[]
-    temperature?: boolean
     reasoning?: ModelCapabilities["reasoning"]
   }
   limit?: {
@@ -143,12 +141,16 @@ function openRouterModel(entry: RecordValue): DiscoveredModel | undefined {
   const pricing = isRecord(entry.pricing) ? entry.pricing : {}
   const reasoning = isRecord(entry.reasoning) ? entry.reasoning : {}
   const supported = stringArray(entry.supported_parameters)
+  const supportedParametersKnown = Array.isArray(entry.supported_parameters)
   const inputModalities = stringArray(architecture.input_modalities).map((modality) => modality === "file" ? "pdf" : modality)
   const outputModalities = stringArray(architecture.output_modalities)
   const capabilities: ModelCapabilities = {}
   if (inputModalities.length > 0) capabilities.input = inputModalities
   if (outputModalities.length > 0) capabilities.output = outputModalities
-  if (supported.length > 0) capabilities.tools = supported.includes("tools") || supported.includes("tool_choice")
+  if (supportedParametersKnown) {
+    capabilities.tools = supported.includes("tools") || supported.includes("tool_choice")
+    capabilities.temperature = supported.includes("temperature")
+  }
   const efforts = effortList(reasoning.supported_efforts)
   const reasoningRequested = supported.includes("reasoning") || supported.includes("reasoning_effort")
   if (reasoningRequested || efforts !== undefined) {
@@ -156,6 +158,8 @@ function openRouterModel(entry: RecordValue): DiscoveredModel | undefined {
       supported: true,
       ...(efforts && efforts.length > 0 ? { effort: efforts } : {}),
     }
+  } else if (supportedParametersKnown) {
+    capabilities.reasoning = { supported: false }
   }
   const limit = limitFrom(
     tokenLimit(entry.context_length ?? entry.max_input_tokens ?? topProvider.context_length),
@@ -411,7 +415,6 @@ function modelsDevModel(value: unknown): CatalogModelInfo | undefined {
   if (!isRecord(value)) return undefined
   const capabilities: NonNullable<CatalogModelInfo["capabilities"]> = {}
   if (typeof value.tool_call === "boolean") capabilities.tools = value.tool_call
-  if (typeof value.temperature === "boolean") capabilities.temperature = value.temperature
   if (isRecord(value.modalities)) {
     const input = [...new Set(stringArray(value.modalities.input).map(catalogModality))]
     const output = [...new Set(stringArray(value.modalities.output).map(catalogModality))]
@@ -570,10 +573,8 @@ function catalogDefinition(info: CatalogModelInfo): ModelDefinition {
   if (Object.keys(limit).length > 0) definition.limit = limit
   const capabilities: ModelCapabilities = {}
   if (typeof info.capabilities?.tools === "boolean") capabilities.tools = info.capabilities.tools
-  if (info.capabilities?.freeform) capabilities.freeform = [...info.capabilities.freeform]
   if (info.capabilities?.input) capabilities.input = [...info.capabilities.input]
   if (info.capabilities?.output) capabilities.output = [...info.capabilities.output]
-  if (typeof info.capabilities?.temperature === "boolean") capabilities.temperature = info.capabilities.temperature
   if (info.capabilities?.reasoning) capabilities.reasoning = info.capabilities.reasoning
   if (Object.keys(capabilities).length > 0) definition.capabilities = capabilities
   if (info.variants?.length) {
@@ -587,18 +588,20 @@ function catalogDefinition(info: CatalogModelInfo): ModelDefinition {
   return definition
 }
 
-// How much authority the gateway's model list has over catalog metadata:
-// - full: the list is sparse (OpenAI, LiteLLM listed fallback), so the catalog fills
-//   limits, capabilities, and reasoning variants.
-// - fields: the list is structured (LiteLLM model info), so the catalog fills missing
-//   fields but never synthesizes reasoning variants.
-// - identity: the list is rich and route-specific (OpenRouter), so the catalog only
-//   supplies identity/display metadata and filters non-chat models.
-type EnrichmentStrategy = "full" | "fields" | "identity"
-
 type PendingModel = {
   model: DiscoveredModel
-  strategy: EnrichmentStrategy
+  openAICompatible: boolean
+}
+
+function withTemperatureFallback(model: DiscoveredModel): DiscoveredModel {
+  if (model.capabilities?.temperature !== undefined) return model
+  return {
+    ...model,
+    capabilities: {
+      ...(model.capabilities ?? {}),
+      temperature: false,
+    },
+  }
 }
 
 function mergeCatalogIdentity(model: DiscoveredModel, base: ModelDefinition): DiscoveredModel {
@@ -614,51 +617,48 @@ function enrichWithCatalog(
   model: DiscoveredModel,
   catalog: CatalogSnapshot,
   providerID: string | undefined,
-  strategy: EnrichmentStrategy,
+  openAICompatible: boolean,
+  onReasoningFallback: (modelID: string) => void,
 ): DiscoveredModel | undefined {
   const known = findCatalogModel(catalog, model.id, providerID)
-  if (!known) return model
+  if (!known) return withTemperatureFallback(model)
   if (known.type !== undefined && known.type !== "chat") return undefined
   const base = catalogDefinition(known)
-  if (strategy === "identity") {
-    const merged = mergeCatalogIdentity(model, base)
-    const temperature = merged.capabilities?.temperature ?? base.capabilities?.temperature
-    if (temperature === undefined || merged.capabilities?.temperature !== undefined) return merged
-    return {
-      ...merged,
-      capabilities: {
-        ...(merged.capabilities ?? {}),
-        temperature,
-      },
-    }
-  }
   // Gateway-reported limit fields are authoritative. Do not fill the remaining limit
   // fields from the catalog when the gateway already gave a partial constraint set,
   // since a missing output could otherwise exceed a smaller reported context.
   const limit = model.limit ?? base.limit
-  const capabilities = base.capabilities || model.capabilities
-    ? { ...(base.capabilities ?? {}), ...(model.capabilities ?? {}) }
-    : undefined
-  if (strategy === "fields") {
-    return {
-      ...mergeCatalogIdentity(model, base),
-      ...(limit ? { limit } : {}),
-      ...(capabilities ? { capabilities } : {}),
+  const gatewayCapabilities = model.capabilities ?? {}
+  const baseCapabilities = base.capabilities ?? {}
+  const reasoningMissing = gatewayCapabilities.reasoning?.supported === undefined
+  let reasoning: ModelCapabilities["reasoning"] | undefined
+  if (reasoningMissing && baseCapabilities.reasoning) {
+    if (openAICompatible) {
+      reasoning = baseCapabilities.reasoning
+      onReasoningFallback(model.id)
+    } else {
+      // Other formats only get the baseline support flag; concrete efforts and
+      // variants remain gateway-owned.
+      reasoning = { supported: baseCapabilities.reasoning.supported }
     }
   }
-  const { variants: baseVariants, ...baseRest } = base
-  // Never borrow catalog reasoning variants when the gateway already described its
-  // reasoning behavior; the two sources can disagree on supported efforts.
+  const capabilities: ModelCapabilities = {
+    ...(baseCapabilities.tools !== undefined ? { tools: baseCapabilities.tools } : {}),
+    ...(baseCapabilities.input ? { input: [...baseCapabilities.input] } : {}),
+    ...(baseCapabilities.output ? { output: [...baseCapabilities.output] } : {}),
+    ...gatewayCapabilities,
+    ...(reasoning ? { reasoning } : {}),
+    temperature: gatewayCapabilities.temperature ?? false,
+  }
   const variants = model.variants !== undefined
     ? model.variants
-    : model.capabilities?.reasoning !== undefined
-      ? undefined
-      : baseVariants
+    : openAICompatible && reasoningMissing
+      ? base.variants
+      : undefined
   return {
-    ...baseRest,
-    ...model,
+    ...mergeCatalogIdentity(model, base),
     ...(limit ? { limit } : {}),
-    ...(capabilities ? { capabilities } : {}),
+    capabilities,
     ...(variants !== undefined ? { variants } : {}),
   }
 }
@@ -684,7 +684,8 @@ function liteLLMListedURL(baseURL: string): URL {
   const url = new URL(baseURL)
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Endpoint must use HTTP or HTTPS")
   const basePath = url.pathname.replace(/\/+$/, "")
-  url.pathname = `${basePath}/models`
+  const root = basePath.endsWith("/v1") ? basePath.slice(0, -3) : basePath
+  url.pathname = `${root}/v1/models`
   return url
 }
 
@@ -749,15 +750,16 @@ export async function discoverModelsWithPayloads(
     const seenModels = new Set<string>()
     const payloads: unknown[] = []
     const warnings: string[] = []
+    const reasoningFallbackModels: string[] = []
     const headers = { ...providerHeaders, ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) }
     const catalogPromise = loadCatalog().then(
       (snapshot) => ({ snapshot }),
       (error: unknown) => ({ error }),
     )
-    const pushModel = (model: DiscoveredModel, strategy: EnrichmentStrategy) => {
+    const pushModel = (model: DiscoveredModel, openAICompatible: boolean) => {
       if (seenModels.has(model.id)) return
       seenModels.add(model.id)
-      models.push({ model, strategy })
+      models.push({ model, openAICompatible })
     }
 
     if (format === "litellm") {
@@ -770,7 +772,7 @@ export async function discoverModelsWithPayloads(
           const entries = entriesFromPayload(payload)
           for (const entry of entries) {
             const model = liteLLMPlainModel(entry)
-            if (model) pushModel(model, "full")
+            if (model) pushModel(model, true)
           }
           warnings.push(`LiteLLM model info failed (${reason}); falling back to ${listedURL.pathname}.`)
         } catch (fallbackError) {
@@ -798,7 +800,7 @@ export async function discoverModelsWithPayloads(
         } else {
           for (const group of groups.values()) {
             const model = liteLLMDefinition(group)
-            if (model) pushModel(model, "fields")
+            if (model) pushModel(model, false)
           }
         }
       } catch (error) {
@@ -808,42 +810,65 @@ export async function discoverModelsWithPayloads(
       if (fallbackReason !== undefined) await fallback(fallbackReason)
     } else if (format === "sub2api") {
       const url = discoveryURL(baseURL, format)
-      let payload: unknown
+      let manifest: unknown[] | undefined
       let primaryReason: string | undefined
       try {
-        payload = await fetchPayload(url, headers, onResponse)
+        const payload = await fetchPayload(url, headers, onResponse)
         if (!isRecord(payload) || !Array.isArray(payload.models)) {
           primaryReason = "response is not a Sub2API Codex model manifest (expected a models array)"
+        } else {
+          manifest = payload.models
+          payloads.push(payload)
         }
       } catch (error) {
         if (isTransientDiscoveryError(error)) throw error
         primaryReason = error instanceof Error ? error.message : String(error)
       }
-      if (primaryReason !== undefined) {
+      let legacyDescription: string | undefined
+      if (manifest === undefined) {
         const fallbackURL = new URL(url)
         fallbackURL.searchParams.delete("format")
         fallbackURL.searchParams.set("client_version", LEGACY_CODEX_CLIENT_VERSION)
         try {
-          payload = await fetchPayload(fallbackURL, headers, onResponse)
+          const payload = await fetchPayload(fallbackURL, headers, onResponse)
+          if (!isRecord(payload) || !Array.isArray(payload.models)) {
+            legacyDescription = `legacy fallback ${fallbackURL.pathname}${fallbackURL.search} is not a Sub2API Codex model manifest (expected a models array)`
+          } else {
+            manifest = payload.models
+            payloads.push(payload)
+          }
         } catch (fallbackError) {
+          if (isTransientDiscoveryError(fallbackError)) throw fallbackError
           const message = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-          throw new Error(
-            `Sub2API discovery failed: ${url.pathname}${url.search} (${primaryReason}); legacy fallback ${fallbackURL.pathname}${fallbackURL.search} failed: ${message}`,
-          )
-        }
-        if (!isRecord(payload) || !Array.isArray(payload.models)) {
-          throw new Error(
-            `Sub2API discovery failed: ${url.pathname}${url.search} (${primaryReason}); legacy fallback ${fallbackURL.pathname}${fallbackURL.search} is not a Sub2API Codex model manifest (expected a models array)`,
-          )
+          legacyDescription = `legacy fallback ${fallbackURL.pathname}${fallbackURL.search} failed: ${message}`
         }
       }
-      if (!isRecord(payload) || !Array.isArray(payload.models)) {
-        throw new Error("The endpoint response is not a Sub2API Codex model manifest (expected a models array)")
-      }
-      payloads.push(payload)
-      for (const entry of payload.models) {
-        const model = codexModel(entry)
-        if (model) pushModel(model, "full")
+      if (manifest !== undefined) {
+        for (const entry of manifest) {
+          const model = codexModel(entry)
+          if (model) pushModel(model, false)
+        }
+      } else {
+        const openAIURL = discoveryURL(baseURL, "openai")
+        openAIURL.searchParams.delete("format")
+        openAIURL.searchParams.delete("client_version")
+        try {
+          const payload = await fetchPayload(openAIURL, headers, onResponse)
+          const entries = entriesFromPayload(payload)
+          if (entries.length === 0) throw new Error("the response contained no models")
+          payloads.push(payload)
+          for (const entry of entries) {
+            const model = openAIModel(entry)
+            if (model) pushModel(model, true)
+          }
+          warnings.push("Sub2API response was not a Codex model manifest; falling back to OpenAI-compatible parsing.")
+        } catch (openAIError) {
+          if (isTransientDiscoveryError(openAIError)) throw openAIError
+          const message = openAIError instanceof Error ? openAIError.message : String(openAIError)
+          throw new Error(
+            `Sub2API discovery failed: ${url.pathname}${url.search} (${primaryReason}); ${legacyDescription}; OpenAI-compatible fallback ${openAIURL.pathname}${openAIURL.search} failed: ${message}`,
+          )
+        }
       }
     } else {
       const origin = new URL(baseURL).origin
@@ -865,20 +890,20 @@ export async function discoverModelsWithPayloads(
           }
         }
         let added = false
-        const addListed = (model: DiscoveredModel | undefined, strategy: EnrichmentStrategy) => {
+        const addListed = (model: DiscoveredModel | undefined, openAICompatible: boolean) => {
           if (!model || seenListed.has(model.id)) return
           seenListed.add(model.id)
           added = true
-          pushModel(model, strategy)
+          pushModel(model, openAICompatible)
         }
         if (effectiveFormat === "openrouter") {
           for (const entry of entries) {
             if (!isRecord(entry)) continue
-            addListed(openRouterModel(entry), hasOpenRouterFields(entry) ? "identity" : "full")
+            addListed(openRouterModel(entry), false)
           }
         } else {
           for (const entry of entries) {
-            addListed(openAIModel(entry), "full")
+            addListed(openAIModel(entry), true)
           }
         }
         if (!added) break
@@ -930,11 +955,24 @@ export async function discoverModelsWithPayloads(
       warnings.push(`models.dev catalog unavailable; model metadata was not enriched (${message}).`)
     }
     const enrichedModels = "snapshot" in catalogResult
-      ? models.flatMap(({ model, strategy }) => {
-          const enriched = enrichWithCatalog(model, catalogResult.snapshot, providerID, strategy)
+      ? models.flatMap(({ model, openAICompatible }) => {
+          const enriched = enrichWithCatalog(
+            model,
+            catalogResult.snapshot,
+            providerID,
+            openAICompatible,
+            (modelID) => reasoningFallbackModels.push(modelID),
+          )
           return enriched ? [enriched] : []
         })
-      : models.map(({ model }) => model)
+      : models.map(({ model }) => withTemperatureFallback(model))
+    if (reasoningFallbackModels.length > 0) {
+      const sample = reasoningFallbackModels.slice(0, 3).join(", ")
+      const suffix = reasoningFallbackModels.length > 3 ? ", ..." : ""
+      warnings.push(
+        `OpenAI-compatible gateway did not report reasoning support for ${reasoningFallbackModels.length} model(s) (e.g. ${sample}${suffix}); reasoning metadata was filled from models.dev.`,
+      )
+    }
     if (enrichedModels.length === 0) throw new Error("The endpoint returned no usable model IDs")
     return { models: enrichedModels, payloads, warnings }
   } catch (error) {

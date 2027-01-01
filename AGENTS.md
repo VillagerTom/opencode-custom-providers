@@ -23,11 +23,14 @@
 - Stored provider documents are re-validated on load (`normalizeProvider`/`validProvider`); invalid entries are dropped rather than crashing.
 
 ## Discovery gotchas
-- Formats: `openai` and `openrouter` hit `<baseURL>/models` (with pagination); `litellm` hits `/v1/model/info` and falls back to `<base>/models` on non-transient failures.
+- Formats: `openai` and `openrouter` hit `<baseURL>/models` (with pagination); `litellm` hits `/v1/model/info` and falls back to `<root>/v1/models` (normalizing a trailing `/v1`) on non-transient failures; `sub2api` hits `?format=codex`, then legacy `?client_version=0.158.0`, then falls back to standard OpenAI-compatible `/models`.
 - OpenRouter-format responses lacking all OpenRouter metadata fields warn and re-parse as OpenAI-compatible.
-- Enrichment fetches `https://models.dev/catalog.json?type=all`; catalog failure only adds a warning. Non-chat catalog `type` values cause the model to be dropped.
-- Enrichment strategy is per-source, not global: `full` (OpenAI, LiteLLM listed fallback, sparse OpenRouter entries) fills limits/capabilities/variants; `fields` (LiteLLM model info) fills missing limit/capability fields without catalog variants; `identity` (rich OpenRouter entries) only fills name/family/type/temperature and filters non-chat models.
-- Gateway-reported limits are authoritative: when any limit field is reported, do not fill remaining limit fields from the catalog. Do not borrow catalog variants when the gateway already described reasoning behavior.
+- Enrichment fetches `https://models.dev/catalog.json?type=all`; catalog failure only adds a warning. Non-chat catalog `type` values cause the model to be dropped. `models.dev` is a low-confidence fallback and never overrides gateway values.
+- Enrichment rules are fixed across formats; the only catalog behavior exception is flagged by whether a model came from an effective OpenAI-compatible parse (including fallbacks from OpenRouter/LiteLLM listed/Sub2API), not by the user-selected format.
+- Enrichment fills name/family/type, whole-group limits only when the gateway reported none, and baseline capabilities tools/input/output/reasoning.supported. Gateway-reported limits are authoritative: when any limit field is reported, do not fill remaining limit fields from the catalog.
+- `temperature` never comes from the catalog: gateway boolean wins, otherwise it is normalized to `false`.
+- Catalog reasoning effort/variants are used only for OpenAI-compatible models whose gateway did not report `reasoning.supported`; a warning is emitted. Other formats never borrow catalog variants, and catalog effort/budget/toggle are stripped to `supported` only for them.
+- Catalog `freeform`, settings, and cost are never synthesized.
 - Canonical-only matches enrich only from the same-named lab provider via `canonical_model_id`; never borrow provider-specific metadata from other providers.
 - Missing cache prices are intentionally filled with the input price (not zero) in both discovery and `normalizeCost`, because the runtime requires numeric cache costs. Keep this conservative fallback.
 
