@@ -588,9 +588,20 @@ function catalogDefinition(info: CatalogModelInfo): ModelDefinition {
   return definition
 }
 
-type PendingModel = {
+export type DiscoveredCandidate = {
   model: DiscoveredModel
   openAICompatible: boolean
+}
+
+export type DiscoveredCandidatesResult = {
+  models: DiscoveredCandidate[]
+  payloads: unknown[]
+  warnings: string[]
+}
+
+export type DiscoveryEnrichmentResult = {
+  models: DiscoveredModel[]
+  warnings: string[]
 }
 
 function withTemperatureFallback(model: DiscoveredModel): DiscoveredModel {
@@ -737,25 +748,19 @@ function entriesFromPayload(payload: unknown): unknown[] {
   return entries
 }
 
-export async function discoverModelsWithPayloads(
+export async function fetchDiscoveredModels(
   baseURL: string,
   apiKey?: string,
   format: DiscoveryFormat = "openai",
   providerHeaders: Record<string, string> = {},
   onResponse?: (response: DiscoveryResponse) => void,
-  providerID?: string,
-): Promise<DiscoveryResult> {
+): Promise<DiscoveredCandidatesResult> {
   try {
-    const models: PendingModel[] = []
+    const models: DiscoveredCandidate[] = []
     const seenModels = new Set<string>()
     const payloads: unknown[] = []
     const warnings: string[] = []
-    const reasoningFallbackModels: string[] = []
     const headers = { ...providerHeaders, ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) }
-    const catalogPromise = loadCatalog().then(
-      (snapshot) => ({ snapshot }),
-      (error: unknown) => ({ error }),
-    )
     const pushModel = (model: DiscoveredModel, openAICompatible: boolean) => {
       if (seenModels.has(model.id)) return
       seenModels.add(model.id)
@@ -949,32 +954,7 @@ export async function discoverModelsWithPayloads(
       }
     }
 
-    const catalogResult = await catalogPromise
-    if ("error" in catalogResult) {
-      const message = catalogResult.error instanceof Error ? catalogResult.error.message : String(catalogResult.error)
-      warnings.push(`models.dev catalog unavailable; model metadata was not enriched (${message}).`)
-    }
-    const enrichedModels = "snapshot" in catalogResult
-      ? models.flatMap(({ model, openAICompatible }) => {
-          const enriched = enrichWithCatalog(
-            model,
-            catalogResult.snapshot,
-            providerID,
-            openAICompatible,
-            (modelID) => reasoningFallbackModels.push(modelID),
-          )
-          return enriched ? [enriched] : []
-        })
-      : models.map(({ model }) => withTemperatureFallback(model))
-    if (reasoningFallbackModels.length > 0) {
-      const sample = reasoningFallbackModels.slice(0, 3).join(", ")
-      const suffix = reasoningFallbackModels.length > 3 ? ", ..." : ""
-      warnings.push(
-        `OpenAI-compatible gateway did not report reasoning support for ${reasoningFallbackModels.length} model(s) (e.g. ${sample}${suffix}); reasoning metadata was filled from models.dev.`,
-      )
-    }
-    if (enrichedModels.length === 0) throw new Error("The endpoint returned no usable model IDs")
-    return { models: enrichedModels, payloads, warnings }
+    return { models, payloads, warnings }
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new Error("Model discovery timed out after 15 seconds")
@@ -984,6 +964,97 @@ export async function discoverModelsWithPayloads(
     }
     throw error
   }
+}
+
+async function catalogResult(): Promise<{ snapshot: CatalogSnapshot } | { error: unknown }> {
+  return loadCatalog().then(
+    (snapshot) => ({ snapshot }),
+    (error: unknown) => ({ error }),
+  )
+}
+
+function catalogUnavailableWarning(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return `models.dev catalog unavailable; model metadata was not enriched (${message}).`
+}
+
+function reasoningFallbackWarning(modelIDs: string[]): string {
+  const sample = modelIDs.slice(0, 3).join(", ")
+  const suffix = modelIDs.length > 3 ? ", ..." : ""
+  return `OpenAI-compatible gateway did not report reasoning support for ${modelIDs.length} model(s) (e.g. ${sample}${suffix}); reasoning metadata was filled from models.dev.`
+}
+
+export async function discoverModelCandidates(
+  baseURL: string,
+  apiKey?: string,
+  format: DiscoveryFormat = "openai",
+  providerHeaders: Record<string, string> = {},
+  onResponse?: (response: DiscoveryResponse) => void,
+  providerID?: string,
+): Promise<DiscoveredCandidatesResult> {
+  const catalogPromise = catalogResult()
+  const fetched = await fetchDiscoveredModels(baseURL, apiKey, format, providerHeaders, onResponse)
+  const result = await catalogPromise
+  const warnings = [...fetched.warnings]
+  if ("error" in result) {
+    warnings.push(catalogUnavailableWarning(result.error))
+    return { ...fetched, warnings }
+  }
+  // Selection only needs readable names and non-chat filtering; all other catalog
+  // metadata is filled after the user submits the selected models.
+  const models = fetched.models.flatMap((candidate) => {
+    const known = findCatalogModel(result.snapshot, candidate.model.id, providerID)
+    if (!known) return [candidate]
+    if (known.type !== undefined && known.type !== "chat") return []
+    const name = candidate.model.name === undefined && known.name ? known.name : candidate.model.name
+    return [{
+      ...candidate,
+      model: name === candidate.model.name ? candidate.model : { ...candidate.model, name },
+    }]
+  })
+  return { models, payloads: fetched.payloads, warnings }
+}
+
+export async function enrichDiscoveredModels(
+  candidates: DiscoveredCandidate[],
+  providerID?: string,
+): Promise<DiscoveryEnrichmentResult> {
+  const result = await catalogResult()
+  const warnings: string[] = []
+  if ("error" in result) {
+    warnings.push(catalogUnavailableWarning(result.error))
+    return { models: candidates.map(({ model }) => withTemperatureFallback(model)), warnings }
+  }
+  const reasoningFallbackModels: string[] = []
+  const models = candidates.flatMap(({ model, openAICompatible }) => {
+    const enriched = enrichWithCatalog(
+      model,
+      result.snapshot,
+      providerID,
+      openAICompatible,
+      (modelID) => reasoningFallbackModels.push(modelID),
+    )
+    return enriched ? [enriched] : []
+  })
+  if (reasoningFallbackModels.length > 0) {
+    warnings.push(reasoningFallbackWarning(reasoningFallbackModels))
+  }
+  if (models.length === 0) throw new Error("The endpoint returned no usable model IDs")
+  return { models, warnings }
+}
+
+export async function discoverModelsWithPayloads(
+  baseURL: string,
+  apiKey?: string,
+  format: DiscoveryFormat = "openai",
+  providerHeaders: Record<string, string> = {},
+  onResponse?: (response: DiscoveryResponse) => void,
+  providerID?: string,
+): Promise<DiscoveryResult> {
+  const candidates = await discoverModelCandidates(baseURL, apiKey, format, providerHeaders, onResponse, providerID)
+  const enriched = await enrichDiscoveredModels(candidates.models, providerID)
+  const warnings = [...new Set([...candidates.warnings, ...enriched.warnings])]
+  return { models: enriched.models, payloads: candidates.payloads, warnings }
 }
 
 export async function discoverModels(

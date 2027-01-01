@@ -233,6 +233,42 @@ const modelSchema = {
 
 const discoveryFormats = ["openai", "sub2api", "openrouter", "litellm"] as const
 
+const discoveredModelSchema = {
+  ...object,
+  properties: {
+    id: { type: "string" },
+    ...modelSchema.properties,
+  },
+  required: ["id"],
+  additionalProperties: false,
+}
+
+const discoveredCandidateSchema = {
+  ...object,
+  properties: {
+    model: discoveredModelSchema,
+    openAICompatible: { type: "boolean" },
+  },
+  required: ["model", "openAICompatible"],
+  additionalProperties: false,
+}
+
+const discoveryResultSchema = {
+  ...object,
+  properties: {
+    models: {
+      type: "array",
+      items: discoveredModelSchema,
+    },
+    warnings: {
+      type: "array",
+      items: { type: "string" },
+    },
+  },
+  required: ["models"],
+  additionalProperties: false,
+}
+
 const providerSchema = {
   ...object,
   properties: {
@@ -333,15 +369,7 @@ export const ProviderManager = Rpc.define({
         properties: {
           models: {
             type: "array",
-            items: {
-              ...object,
-              properties: {
-                id: { type: "string" },
-                ...modelSchema.properties,
-              },
-              required: ["id"],
-              additionalProperties: false,
-            },
+            items: discoveredCandidateSchema,
           },
           warnings: {
             type: "array",
@@ -353,6 +381,24 @@ export const ProviderManager = Rpc.define({
       },
       errors: {
         discovery_failed: { ...object, properties: { message: { type: "string" } }, required: ["message"], additionalProperties: false },
+      },
+    },
+    enrich: {
+      input: {
+        ...object,
+        properties: {
+          models: {
+            type: "array",
+            items: discoveredCandidateSchema,
+          },
+          providerID: { type: "string" },
+        },
+        required: ["models"],
+        additionalProperties: false,
+      },
+      output: discoveryResultSchema,
+      errors: {
+        enrichment_failed: { ...object, properties: { message: { type: "string" } }, required: ["message"], additionalProperties: false },
       },
     },
     keyHint: {

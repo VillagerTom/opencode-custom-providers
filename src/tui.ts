@@ -31,6 +31,7 @@ type SelectOptions<Value> = {
 type FlexibleSelect = <Value>(options: SelectOptions<Value>) => Promise<Value | undefined>
 type ListAction = { type: "add" } | { type: "delete"; id: string } | { type: "export"; id: string }
 type ModelListAction = { type: "add" } | { type: "delete"; id: string } | { type: "submit" }
+type DiscoveredCandidate = { model: DiscoveredModel; openAICompatible: boolean }
 type PromptAnswer = { cancelled: true } | { cancelled: false; value: string | undefined }
 
 const DEFAULT_PACKAGE = "@opencode/ai/providers/openai-compatible"
@@ -234,15 +235,15 @@ export default Plugin.define({
       })
       if (format === undefined) return
 
-      let availableModels: DiscoveredModel[]
+      let candidates: DiscoveredCandidate[]
       try {
         const result = await manager.discover({
           baseURL: options.baseURL,
           ...(options.apiKey ? { apiKey: options.apiKey } : {}),
           ...(options.providerID ? { providerID: options.providerID } : {}),
           format,
-        }) as unknown as { models: DiscoveredModel[]; warnings?: string[] }
-        availableModels = result.models
+        }) as unknown as { models: DiscoveredCandidate[]; warnings?: string[] }
+        candidates = result.models
         if (result.warnings?.length) {
           context.ui.toast.show({
             title: "Discovery warning",
@@ -255,20 +256,39 @@ export default Plugin.define({
         return
       }
 
+      const availableModels = candidates.map(({ model }) => model)
       const selectedIDs = await selectModels(context, availableModels, [...models.keys()], (submit) => {
         finishSelection = submit
       })
       if (selectedIDs === undefined) return
       const selected = new Set(selectedIDs)
-      for (const model of availableModels) {
-        if (selected.has(model.id)) {
-          if (!models.has(model.id)) {
-            const { id, ...definition } = model
-            models.set(id, definition)
+      const additions = candidates.filter(({ model }) => selected.has(model.id) && !models.has(model.id))
+      let enrichedModels: DiscoveredModel[] = []
+      if (additions.length > 0) {
+        try {
+          const result = await manager.enrich({
+            models: additions,
+            ...(options.providerID ? { providerID: options.providerID } : {}),
+          }) as unknown as { models: DiscoveredModel[]; warnings?: string[] }
+          enrichedModels = result.models
+          if (result.warnings?.length) {
+            context.ui.toast.show({
+              title: "Model enrichment warning",
+              message: result.warnings.join("\n"),
+              variant: "warning",
+            })
           }
-        } else if (models.has(model.id)) {
-          models.delete(model.id)
+        } catch (error) {
+          context.ui.toast.show({ title: "Could not enrich models", message: errorMessage(error), variant: "error" })
+          return
         }
+      }
+      for (const model of enrichedModels) {
+        const { id, ...definition } = model
+        models.set(id, definition)
+      }
+      for (const model of availableModels) {
+        if (!selected.has(model.id) && models.has(model.id)) models.delete(model.id)
       }
     }
 

@@ -1,7 +1,7 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { ProviderManager, type DiscoveryFormat, type ModelCost, type ProviderDefinition } from "./rpc.js"
 import { modelDefinitionError, normalizeModelDefinitions } from "./model.js"
-import { discoverModelsWithPayloads } from "./discovery.ts"
+import { discoverModelCandidates, enrichDiscoveredModels, type DiscoveredCandidate } from "./discovery.ts"
 
 const STORAGE_KEY = "providers"
 const INTEGRATION_PREFIX = "opencode-custom-provider:"
@@ -242,7 +242,7 @@ export default Plugin.define({
           let apiKey = request.apiKey
           if (!apiKey && provider) apiKey = await savedKey(provider)
           const format: DiscoveryFormat = request.format ?? "openai"
-          const result = await discoverModelsWithPayloads(
+          const result = await discoverModelCandidates(
             request.baseURL,
             apiKey,
             format,
@@ -253,6 +253,15 @@ export default Plugin.define({
           return { models: result.models, warnings: result.warnings }
         } catch (error) {
           return rpcContext.error("discovery_failed", String(error), { message: String(error) })
+        }
+      },
+      enrich: async (input, rpcContext) => {
+        const request = input as { models: DiscoveredCandidate[]; providerID?: string }
+        try {
+          const result = await enrichDiscoveredModels(request.models, request.providerID)
+          return { models: result.models, warnings: result.warnings }
+        } catch (error) {
+          return rpcContext.error("enrichment_failed", String(error), { message: String(error) })
         }
       },
       keyHint: async (input, rpcContext) => {

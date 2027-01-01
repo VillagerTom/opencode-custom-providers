@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { discoveryURL, discoverModelsWithPayloads } from "../src/discovery.ts"
+import { discoveryURL, discoverModelsWithPayloads, fetchDiscoveredModels } from "../src/discovery.ts"
 import type { DiscoveryFormat } from "../src/rpc.js"
 
 const FORMATTED = process.argv.includes("--formatted")
@@ -70,15 +70,12 @@ if (!keyCancelled && apiKey) {
   process.stdout.write(`base_url: ${baseURL}\nformat: ${format}\nformatted: ${FORMATTED}\n---\n`)
 
   try {
-    const result = await discoverModelsWithPayloads(
-      baseURL,
-      apiKey,
-      format,
-      {},
-      ({ status, statusText }) => {
-        process.stderr.write(`HTTP ${status} ${statusText}\n`)
-      },
-    )
+    const onResponse = ({ status, statusText }: { status: number; statusText: string }) => {
+      process.stderr.write(`HTTP ${status} ${statusText}\n`)
+    }
+    const result = FORMATTED
+      ? await discoverModelsWithPayloads(baseURL, apiKey, format, {}, onResponse)
+      : await fetchDiscoveredModels(baseURL, apiKey, format, {}, onResponse)
     for (const warning of result.warnings) process.stderr.write(`Warning: ${warning}\n`)
     const output = FORMATTED
       ? result.models
